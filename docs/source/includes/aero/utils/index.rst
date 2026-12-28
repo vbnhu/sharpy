@@ -7,3 +7,4 @@ Aerodynamic Utilities
 
 	./airfoilpolars/index
 	./mapping/index
+	./trefftz/index
