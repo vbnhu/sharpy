@@ -45,8 +45,13 @@ engine, the landing gear, gaps and the interference are not included. Add them a
 python minimum_drag.py <folder of the FLEXOP model> <output folder> --speeds 35 55 --case clean --source nfoil
 ```
 
-The result, with the flaps at zero as a reference, is in `minimumdragtrim/trim.csv` in the output folder of each case. Compare
-the cases and the sources before you use a flap setting: the optimum depends on the transition.
+The result, with the flaps at zero as a reference, is in `minimumdragtrim/trim.csv` in the output folder of each case. If
+`converged` is 1, the last check moved one pair at a time to both sides and found no trim with less drag. This does not exclude
+a better trim with several pairs moved at the same time. The trims of the check are in `iterations.csv`. Compare the cases and the
+sources before you use a flap setting: the optimum depends on the transition.
+
+With `--refinement`, the FLEXOP model also moves the inner end of the elevons (0.22, 0.17 and 0.16 m from the centreline for
+1, 2 and 3). A comparison of refinements includes this change of the geometry.
 
 ## Data (`tflex_polars.h5`)
 

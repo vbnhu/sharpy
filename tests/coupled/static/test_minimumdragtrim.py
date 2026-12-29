@@ -14,6 +14,7 @@ import sharpy.utils.algebra as algebra
 import sharpy.utils.settings as settings_utils
 from sharpy.aero.utils.airfoilpolars import FlapPolar, Polar
 from sharpy.solvers.minimumdragtrim import MinimumDragTrim, SectionDrag
+from sharpy.solvers.staticcoupled import StaticCoupled
 
 
 class TestMinimumDragTrim(unittest.TestCase):
@@ -128,6 +129,8 @@ class TestMinimumDragTrim(unittest.TestCase):
                 self.assertLess(optimum['drag'], reference['drag'] * (0.99 if polars else 0.999))
                 self.assertGreater(min(abs(optimum[name]) for name in ('inner', 'middle', 'outer')), 0.1)
 
+                self.assertTrue(solver.solver.settings['strict_convergence'])
+
                 # the data have the optimum, and the two sides have the same deflections
                 deflections = solver.data.aero.data_dict['control_surface_deflection']
                 for i, name in enumerate(self.pairs):
@@ -204,6 +207,42 @@ class TestMinimumDragTrim(unittest.TestCase):
 
         solver, _ = self.run_case('modal', changes=[add_modes], max_refresh=0)
         self.assertEqual(solver.data.structure.timestep_info[-1].modal, {'freq': np.ones(1)})
+
+
+class TestConvergence(unittest.TestCase):
+
+    def test_same_norm(self):
+        """Another shape with the same norm of the positions, and a rotation of the lattice only"""
+        solver = StaticCoupled()
+        solver.settings = {'max_iter': 10, 'tolerance': 1e-9, 'strict_convergence': True,
+                           'nonlifting_body_interactions': False}
+        solver.print_info = False
+        node, chord = np.array([[0., 1., 0.1]]), np.array([[[0., 1.]], [[0., 0.]], [[0., 0.]]])
+        down, twisted = node * [1., 1., -1.], chord + [[[0., 0.]], [[0., 0.]], [[0., 0.1]]]
+        for i, (pos, zeta, converged) in enumerate(((node, chord, False), (down, chord, False), (down, chord, True),
+                                                    (down, twisted, False), (down, twisted, True))):
+            with self.subTest(i):
+                solver.data = SimpleNamespace(
+                    ts=0, structure=SimpleNamespace(timestep_info=[SimpleNamespace(pos=pos)]),
+                    aero=SimpleNamespace(timestep_info=[SimpleNamespace(zeta=[zeta])]))
+                self.assertEqual(solver.convergence(i, 0), converged)
+                self.assertEqual(solver.converged, converged)
+
+        solver.data.aero.timestep_info[0].zeta = [np.nan * twisted]
+        self.assertFalse(solver.convergence(5, 0))
+
+    def test_nonlifting_body(self):
+        solver = StaticCoupled()
+        solver.settings = {'max_iter': 10, 'tolerance': 1e-9, 'strict_convergence': True,
+                           'nonlifting_body_interactions': True}
+        solver.print_info = False
+        for i, (angle, converged) in enumerate(((0., False), (0.1, False), (0.1, True))):
+            grid = SimpleNamespace(zeta=[0.15 * np.array([[[0.]], [[np.cos(angle)]], [[np.sin(angle)]]])])
+            solver.data = SimpleNamespace(
+                ts=0, structure=SimpleNamespace(timestep_info=[SimpleNamespace(pos=np.array([[0., 1., 0.1]]))]),
+                aero=SimpleNamespace(timestep_info=[SimpleNamespace(zeta=[np.ones((3, 1, 2))])]),
+                nonlifting_body=SimpleNamespace(timestep_info=[grid]))
+            self.assertEqual(solver.convergence(i, 0), converged)
 
 
 class AnalyticTrim(MinimumDragTrim):
@@ -317,6 +356,210 @@ class TestSearch(unittest.TestCase):
                         drags.append(body([*start, flap, 0.]))
                 self.assertLess(solver.optimum[1]['drag'], min(drags) + 6e-3)
                 self.assertLessEqual(solver.optimum[1]['drag'], solver.reference[1]['drag'])
+
+    def test_minimum_between_two_derivative_points(self):
+        """The finite differences give no gradient, or one with the wrong sign"""
+        for optimum in (0.00435, 0.003, -0.002):
+            def circulation(x):
+                ratio = 0.1 + 40. * (x[2] - optimum) ** 2
+                return 10. * np.array([1. + ratio, 1. - ratio])
+
+            for functions in ({'circulation': circulation}, {'body': lambda x: 20. + 1000. * (x[2] - optimum) ** 2}):
+                with self.subTest(optimum=optimum, function=list(functions)):
+                    solver = AnalyticTrim([self.limits] * 2, lambda x, drag: [x[3] - drag, x[0], x[1]], **functions)
+                    solver.run()
+                    minimum = solver.evaluate(np.array([0., 0., optimum, 0.]))['drag']
+                    self.assertAlmostEqual(solver.optimum[1]['drag'], minimum, delta=2e-3)
+                    self.assertTrue(solver.converged)
+
+    def test_check_at_the_bound_of_the_elevator(self):
+        """The check of the optimum keeps the flap that it moves, although the elevator is at its bound"""
+        def one_flap(x, drag):
+            return [x[3] - drag, x[0], x[1] - 0.1395 - 0.5 * x[2]]
+
+        def two_flaps(x, drag):
+            return [x[4] - drag, x[0], x[1] - 0.14 - 0.8 * x[2] - 0.5 * x[3]]
+
+        def drag_of_two_flaps(x):
+            return 20. + 1000. * (x[2] - 0.00435) ** 2 + 100. * (x[3] - 0.00435) ** 2
+
+        # the slope is only negative between the start and 0.0009, which is closer than the steps of the derivatives
+        # moving one flap back is not enough: the others have to compensate each other along the bound
+        def three_groups(x, drag):
+            return [x[4] - drag, x[0], x[1] + 0.9 * x[2] + 0.5 * x[3] - 0.14]
+
+        def drag_of_three_groups(x):
+            return 20. + 100. * abs(x[2] + 0.0009) + 1500. * (x[3] - 0.00162) ** 2 + 20. * (0.14 - x[1])
+
+        # the cheapest way to compensate the first flap is the one with the least effect
+        def four_groups(x, drag):
+            return [x[5] - drag, x[0], x[1] - 0.14 - 0.8 * x[2] - 0.6 * x[3] - 0.4 * x[4]]
+
+        def drag_of_four_groups(x):
+            return 20. + 1000. * np.dot([0.8, 0.6, 0.04], (np.array(x[2:5]) - 0.00435) ** 2)
+
+        cases = ((2, one_flap, lambda x: 20. + 15. * abs(x[2] - 0.0009), 20.),
+                 (3, two_flaps, drag_of_two_flaps,
+                  scipy.optimize.minimize_scalar(lambda f: drag_of_two_flaps([0., 0., f, -1.6 * f])).fun),
+                 (3, three_groups, drag_of_three_groups, 20.),
+                 (4, four_groups, drag_of_four_groups, scipy.optimize.minimize(
+                     lambda v: 1e3 * drag_of_four_groups([0., 0., *v]), np.zeros(3), method='SLSQP',
+                     constraints={'type': 'ineq', 'fun': lambda v: -np.dot([0.8, 0.6, 0.4], v)}).fun / 1e3))
+        for n, residual, body, minimum in cases:
+            with self.subTest(residual.__name__):
+                solver = AnalyticTrim([self.limits] * n, residual, body=body)
+                solver.run()
+                self.assertTrue(solver.converged)
+                self.assertTrue(solver.is_allowed(solver.optimum))
+                # one of the slopes is 100 N/rad, and the smallest step is 5e-4
+                self.assertAlmostEqual(solver.optimum[1]['drag'], minimum, delta=1e-2)
+
+    def test_wrong_direction_at_the_bound(self):
+        """
+        The elevator and the flap start at their bounds. The flap can move, but the derivatives from the finite
+        differences say that the elevator would leave its bound
+        """
+        limit = np.radians(8.)
+
+        def residual(x, drag):
+            change = x[2] + limit
+            return [x[3] - drag, 100. * x[0], 1000. * (x[1] - limit + 0.02 * change - 3. * change ** 2)]
+
+        solver = AnalyticTrim([[-limit, limit]] * 2, residual, body=lambda x: 20. - 20. * (x[2] + limit))
+        solver.settings['initial_deflection'] = {'elevator': limit, 'flap_1': -limit}
+        solver.run()
+        self.assertTrue(solver.converged)
+        self.assertAlmostEqual(solver.optimum[1]['drag'], 20. - 20. * 0.02 / 3., delta=1e-2)
+
+    def test_trial_without_a_trim(self):
+        """The first step of the check has no trim. This does not end the search, and the deflections stay small"""
+        def residual(x, drag):
+            return [x[4] - drag, 100. * x[0], 1000. * (x[1] - 0.14 - 0.8 * x[2] - 0.05 * x[3] - 0.2 * x[3] ** 2)]
+
+        solver = AnalyticTrim([self.limits] * 3, residual, body=lambda x: 20. + 100. * (x[2] ** 2 + x[3] ** 2))
+        solver.settings['initial_deflection'] = {'elevator': 0.14}
+        solver.run()
+        self.assertTrue(solver.converged)
+        self.assertAlmostEqual(solver.optimum[1]['drag'], 20., delta=1e-3)
+        self.assertLess(max(np.abs(x[1:-1]).max() for x, _ in solver.history), 0.2)
+
+    def test_start_at_the_bound(self):
+        """The search starts exactly at a bound that SciPy finds outside after rounding"""
+        for limits in ([-0.14, 0.02], [-0.04, 0.11], [-0.01, 0.1]):
+            with self.subTest(limits):
+                solver = AnalyticTrim([self.limits, limits], lambda x, drag: [x[3] - drag, x[0], x[1]],
+                                      body=lambda x: 20. + 10. * x[2])
+                solver.settings['initial_deflection'] = {'flap_1': limits[0]}
+                solver.run()
+                self.assertAlmostEqual(solver.optimum[0][2], limits[0])
+
+    def test_angle_tolerance(self):
+        """The last check has steps of the tolerance"""
+        solver = AnalyticTrim([self.limits] * 2, lambda x, drag: [x[3] - drag, x[0], x[1]],
+                              body=lambda x: 20. + 1e4 * (x[2] - 0.0005) ** 2)
+        solver.run()
+        self.assertAlmostEqual(solver.optimum[1]['drag'], 20., delta=1e-3)
+
+    def test_solution_that_changes(self):
+        """The solution at the same point has another residual and more drag when it is repeated"""
+        solver = AnalyticTrim([self.limits] * 2, lambda x, drag: [x[3] - drag, x[0], x[1]],
+                              body=lambda x: 20. + 100. * (x[2] - 0.05) ** 2)
+        evaluate = solver.evaluate
+
+        def evaluate_with_memory(x):
+            repeated = any(np.array_equal(x, other) for other, _ in solver.history)
+            state = evaluate(x)
+            if repeated:
+                state['residual'][0] += 0.03
+            return state
+
+        solver.evaluate = evaluate_with_memory
+        solver.run()
+        self.assertTrue(solver.is_trimmed(solver.optimum[1]))
+        self.assertTrue(solver.is_trimmed(solver.history[-1][1]))
+        self.assertIs(solver.history[-1][0], solver.optimum[0])
+        self.assertAlmostEqual(solver.optimum[1]['drag'], 20., delta=2e-3)
+
+        # more drag when it is repeated
+        solver = AnalyticTrim([self.limits] * 2, lambda x, drag: [x[3] - drag, x[0], x[1]], body=lambda x: 20.)
+        evaluate = solver.evaluate
+
+        def evaluate_with_more_drag(x):
+            repeated = any(np.array_equal(x, other) for other, _ in solver.history)
+            state = evaluate(x)
+            state['drag'] += 0.005 * repeated
+            return state
+
+        solver.evaluate = evaluate_with_more_drag
+        with self.assertRaisesRegex(RuntimeError, 'does not give the same optimum'):
+            solver.run()
+
+    def test_outside_the_polars(self):
+        """The drag falls, but the polars end at 0.05"""
+        solver = AnalyticTrim([self.limits] * 2, lambda x, drag: [x[3] - drag, x[0], x[1]],
+                              body=lambda x: 20. - 10. * x[2])
+        evaluate = solver.evaluate
+
+        def evaluate_in_range(x, end=0.05):
+            state = evaluate(x)
+            state['in_range'] = float(x[2] <= end)
+            return state
+
+        solver.evaluate = evaluate_in_range
+        solver.run()
+        self.assertEqual(solver.optimum[1]['in_range'], 1.)
+        self.assertAlmostEqual(solver.optimum[0][2], 0.05, delta=2e-3)
+
+        solver.evaluate = lambda x: evaluate_in_range(x, -1.)
+        with self.assertRaisesRegex(RuntimeError, 'no trim within the bounds'):
+            solver.run()
+
+    def test_slow_approach_to_the_bound(self):
+        """The first trims exceed the bound of the elevator, by less each time"""
+        solver = AnalyticTrim([self.limits] * 2,
+                              lambda x, drag: [x[3] - drag, x[0],
+                                               1000. * (x[1] - 0.1404 + 0.005 * x[2] - 0.015 * x[2] ** 2)],
+                              body=lambda x: 20. + 10. * x[2])
+        solver.run()
+        self.assertTrue(solver.is_allowed(solver.optimum))
+        flap = scipy.optimize.brentq(lambda value: 0.0004 - 0.005 * value + 0.015 * value ** 2, 0.08, 0.14)
+        self.assertAlmostEqual(solver.optimum[0][2], flap, delta=3e-3)
+
+    def test_no_effect_on_the_moment(self):
+        """Clear errors if the groups cannot trim"""
+        solver = AnalyticTrim([[0., 0.], self.limits], lambda x, drag: [x[3] - drag, x[0], x[1] + 0.025])
+        with self.assertRaisesRegex(RuntimeError, 'no effect on the pitching moment'):
+            solver.run()
+        solver = AnalyticTrim([self.limits] * 2, lambda x, drag: [x[3] - drag, x[0], x[2] + 0.025])
+        with self.assertRaisesRegex(RuntimeError, 'trim_surfaces cannot trim'):
+            solver.run()
+
+        # the lift and the moment are not independent
+        for flap in (0., 1.):
+            solver = AnalyticTrim([[0., 0.], self.limits],
+                                  lambda x, drag: [x[3] - drag, 100. * x[0] + flap * x[2],
+                                                   100. * x[0] + flap * x[2] + 100. * x[1]])
+            with self.assertRaisesRegex(RuntimeError, 'cannot trim'):
+                solver.run()
+
+        def moment(elevator):
+            return np.interp(elevator, [0., 0.01, 0.05, 0.1], [0., 0.01, 0.15, 0.])
+
+        solver = AnalyticTrim([self.limits] * 2, lambda x, drag: [x[3] - drag, x[0], moment(x[1]) + x[2] - 0.1])
+        with self.assertRaisesRegex(RuntimeError, 'no trim of the reference'):
+            solver.run()
+
+    def test_small_travel(self):
+        """No solution is outside the bounds of a flap that moves less than the steps"""
+        for limits in ([0., 0.0004], [-0.001, 0.0004], [-0.0004, 0.]):
+            with self.subTest(limits):
+                solver = AnalyticTrim([self.limits, limits], lambda x, drag: [x[3] - drag, x[0], x[1]],
+                                      body=lambda x: 20. - 100. * x[2])
+                solver.run()
+                self.assertAlmostEqual(solver.optimum[0][2], limits[1])
+                flaps = np.array([x[2] for x, _ in solver.history])
+                self.assertGreaterEqual(flaps.min(), limits[0] - 1e-9)
+                self.assertLessEqual(flaps.max(), limits[1] + 1e-9)
 
     def test_fixed_elevator(self):
         """The flap has to trim, although the elevator has more effect"""

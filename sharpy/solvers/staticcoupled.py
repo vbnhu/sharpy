@@ -55,6 +55,13 @@ class StaticCoupled(BaseSolver):
     settings_default['tolerance'] = 1e-5
     settings_description['tolerance'] = 'Convergence threshold for the FSI loop'
 
+    settings_types['strict_convergence'] = 'bool'
+    settings_default['strict_convergence'] = False
+    settings_description['strict_convergence'] = 'Compare the ``tolerance`` with the relative change of the positions of ' \
+                                                 'the nodes and the grids. If off, it is compared with the change of ' \
+                                                 'the norm of the node positions, which does not show torsion or a ' \
+                                                 'change of shape with the same norm'
+
     settings_types['relaxation_factor'] = 'float'
     settings_default['relaxation_factor'] = 0.
     settings_description['relaxation_factor'] = 'Relaxation parameter in the FSI iteration. 0 is no relaxation and -> 1 is very relaxed'
@@ -90,6 +97,7 @@ class StaticCoupled(BaseSolver):
         self.aero_solver = None
 
         self.previous_force = None
+        self.previous_points = None
         self.converged = False
 
         self.residual_table = None
@@ -279,6 +287,7 @@ class StaticCoupled(BaseSolver):
             # quit(-1)
 
         return_value = None
+        previous_points, self.previous_points = self.previous_points, self.grid_points()
         if i_iter == 0:
             self.initial_residual = np.linalg.norm(self.data.structure.timestep_info[self.data.ts].pos)
             self.previous_residual = self.initial_residual
@@ -298,12 +307,17 @@ class StaticCoupled(BaseSolver):
             return False
 
         self.current_residual = np.linalg.norm(self.data.structure.timestep_info[self.data.ts].pos)
+        if self.settings['strict_convergence']:
+            # not a number if one of the points is not
+            change = np.max([np.linalg.norm(new - old) / max(np.linalg.norm(new), sys.float_info.min)
+                             for new, old in zip(self.previous_points, previous_points)])
+        else:
+            change = np.abs(self.current_residual - self.previous_residual)/self.initial_residual
         if self.print_info:
             forces = self.data.structure.timestep_info[self.data.ts].total_forces
             res_print = -np.inf
-            if (np.abs(self.current_residual - self.previous_residual) >
-                sys.float_info.epsilon*10):
-                res_print = np.log10(np.abs(self.current_residual - self.previous_residual)/self.initial_residual)
+            if change > sys.float_info.epsilon*10:
+                res_print = np.log10(change)
 
             self.residual_table.print_line([i_iter,
                     i_step,
@@ -317,7 +331,7 @@ class StaticCoupled(BaseSolver):
                     ])
 
         if return_value is None:
-            if np.abs(self.current_residual - self.previous_residual)/self.initial_residual < self.settings['tolerance']:
+            if change < self.settings['tolerance']:
                 return_value = True
                 self.converged = True
             else:
@@ -328,6 +342,21 @@ class StaticCoupled(BaseSolver):
             return_value = False
 
         return return_value
+
+    def grid_points(self):
+        """
+        Positions of the nodes, the lattice and the nonlifting bodies. The grids also show the torsion
+
+        Returns:
+            list(np.array): Positions, or ``None`` without ``strict_convergence``
+        """
+        if not self.settings['strict_convergence']:
+            return None
+        grids = [self.data.aero.timestep_info[self.data.ts].zeta]
+        if self.settings['nonlifting_body_interactions']:
+            grids.append(self.data.nonlifting_body.timestep_info[self.data.ts].zeta)
+        return [self.data.structure.timestep_info[self.data.ts].pos.copy()] + \
+            [np.hstack([zeta.ravel() for zeta in grid]) for grid in grids if len(grid)]
 
     def change_trim(self, alpha, thrust, thrust_nodes, tail_deflection, tail_cs_index):
         # self.cleanup_timestep_info()

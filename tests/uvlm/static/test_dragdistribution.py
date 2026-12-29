@@ -128,6 +128,29 @@ class TestTrefftz(unittest.TestCase):
                         eigenvalues = np.linalg.eigvalsh(influence + influence.T)
                         self.assertGreater(eigenvalues[0], -0.02 * eigenvalues[-1])
 
+    def test_negative_part_of_the_drag(self):
+        """Wide strips of two surfaces close to each other: the total is positive only because of a third surface"""
+        edge = np.array([np.zeros(3), [0., 0.1, 1.], np.zeros(3)])
+        edges = [edge, edge + np.array([[5.], [0.], [0.122]]), np.array([[0., 0.], [100., 101.], [0., 0.]])]
+        gamma = [np.array([0.3, 1.]), np.array([-0.3, -1.]), np.ones(1)]
+
+        def drag(n):
+            strips = trefftz.wake_forces([edge[1:] for edge in edges[:n]], gamma[:n], self.rho, self.speed,
+                                         trefftz.wake_influence(edges[:n]))
+            return sum(strip[0].sum() for strip in strips)
+
+        self.assertLess(drag(2), 0.)
+        self.assertGreater(drag(3), 0.)
+        self.assertGreater(trefftz.interaction_error(edges, gamma, self.rho), 0.1 * drag(3))
+        # a vortex in the middle of a strip of a connected surface
+        connected = [np.array([np.zeros(4), [0., 1., 1.5, 2.], np.zeros(4)]),
+                     np.array([[0., 1., 1.5, 2.], [0., 0.5, 0.75, 1.], np.zeros(4)])]
+        with np.errstate(all='ignore'):
+            self.assertEqual(trefftz.interaction_error(connected, [np.ones(3)] * 2, self.rho), np.inf)
+
+        for i in (0, 2):
+            self.assertLess(trefftz.interaction_error(edges[i:i + 1], gamma[i:i + 1], self.rho), 1e-10)
+
     def test_wind_axes(self):
         np.testing.assert_allclose(trefftz.wind_axes([3., 0., 0.]), np.eye(3))
         flow = np.array([1., 0.2, -0.3])

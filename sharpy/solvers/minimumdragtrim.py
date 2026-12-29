@@ -12,6 +12,10 @@ from sharpy.postproc.dragdistribution import DragDistribution
 from sharpy.utils.solver_interface import solver, BaseSolver
 
 
+class NoTrim(RuntimeError):
+    """The aircraft cannot be trimmed close to a point"""
+
+
 @solver
 class MinimumDragTrim(BaseSolver):
     r"""
@@ -40,12 +44,26 @@ class MinimumDragTrim(BaseSolver):
         4. The derivatives are computed again at the optimum, and step 3 is repeated, until the optimum moves by less
            than ``angle_step``.
 
+        5. The optimum is checked without the model: each group moves in both directions, first by half of
+           ``angle_step``, then by smaller steps down to ``angle_tolerance``, and the solver trims the aircraft again with
+           the group that has the largest effect on the moment, or with each of the others if that one is at its bound. A
+           trim with less drag is the new optimum, and the check goes on from there.
+
     The solution in the data is the optimum. The reference and the optimum are written to ``trim.csv`` in the folder
     ``minimumdragtrim``, and all the solutions to ``iterations.csv``, with angles in degrees. In these files, ``in_range``
-    is 0 if a section is outside the range of its polar.
+    is 0 if a section is outside the range of its polar. The optimum always has all sections inside. In ``trim.csv``,
+    ``converged`` is 0 if step 5 did not end within ``max_iter`` rounds. It is 1 also if the aircraft could not be trimmed
+    in some of the directions: ``iterations.csv`` shows the trims.
 
-    The search ends if the model finds no gain above a tenth of the ``force_tolerance``. The reported optimum never has more
-    drag than the reference, unless the reference is outside the bounds.
+    The search ends if there is no gain above a tenth of the ``force_tolerance``. The reported optimum never has more
+    drag than the reference, apart from this difference, unless the reference is outside the bounds or the polars.
+
+    Note:
+        The search is global in the model, but step 5 only shows that the optimum is a local minimum of the solver, in the
+        directions that it checks. A change of several groups at the same time can still give less drag.
+
+    Note:
+        This solver switches on ``strict_convergence`` in ``StaticCoupled``.
 
     Note:
         The control surfaces have to be static (type 0), or controlled (type 2) without a deflection set by a controller.
@@ -156,6 +174,7 @@ class MinimumDragTrim(BaseSolver):
         self.history = []
         self.reference = None
         self.optimum = None
+        self.converged = False
         self.model = None
 
     def initialise(self, data, custom_settings=None, restart=False):
@@ -167,6 +186,8 @@ class MinimumDragTrim(BaseSolver):
         self.solver.initialise(self.data, self.settings['solver_settings'], restart=restart)
         if not hasattr(self.solver, 'change_trim'):
             raise ValueError('MinimumDragTrim needs a solver that can change the trim, as StaticCoupled')
+        if 'strict_convergence' in self.solver.settings:
+            self.solver.settings['strict_convergence'] = True
         nodes = np.atleast_1d(self.settings['thrust_nodes'])
         if not np.all(np.any(data.structure.ini_info.steady_applied_forces[nodes, :3], axis=1)):
             raise ValueError('MinimumDragTrim needs a force at each of the thrust_nodes in the fem.h5 file')
@@ -219,15 +240,28 @@ class MinimumDragTrim(BaseSolver):
             self.print('Derivatives at the optimum')
             previous = self.optimum[0]
             self.model = self.linearise(previous)
+            if not self.is_trimmed(self.model.state):
+                self.find_trim(self.model.nearest_trim())
             self.optimum = self.minimise_drag()
             if np.abs(self.optimum[0] - previous)[:-1].max() < self.settings['angle_step']:
                 break
         else:
             if self.settings['max_refresh']:
                 self.print('The optimum still moves with new derivatives')
+        if self.is_allowed(self.reference) and self.reference[1]['drag'] < self.optimum[1]['drag']:
+            self.optimum = self.reference
+        self.print('Trims close to the optimum')
+        self.optimum, self.converged = self.check_minimum(self.optimum)
+        if not self.converged:
+            self.print('The optimum still moves')
         if self.history[-1][0] is not self.optimum[0]:
             # the data have the last solution
-            self.optimum = self.optimum[0], self.evaluate(self.optimum[0])
+            x, state = self.optimum
+            self.model.move(x, state)
+            self.optimum = self.find_trim(x)
+            if not self.is_allowed(self.optimum) or abs(self.optimum[1]['drag'] - state['drag']) > self.least_gain or \
+                    np.abs(self.optimum[0] - x)[:-1].max() > self.settings['angle_tolerance']:
+                raise RuntimeError('MinimumDragTrim: the solver does not give the same optimum again')
         if modal is not None:
             self.data.structure.timestep_info[-1].modal = modal
 
@@ -280,13 +314,16 @@ class MinimumDragTrim(BaseSolver):
 
     def linearise(self, x):
         """
-        Model with derivatives from finite differences, inside the bounds
+        Model with derivatives from finite differences. They stay inside the bounds, except for groups that cannot move,
+        because the reference can need them
         """
         state = self.evaluate(x)
         derivatives = []
         for i, step in enumerate(self.steps):
-            if 0 < i < len(x) - 1 and x[i] + step > self.bounds[i - 1, 1]:
-                step = -step
+            if 0 < i < len(x) - 1 and np.ptp(self.bounds[i - 1]) > 0.:
+                down, up = self.bounds[i - 1] - x[i]
+                if step > up:
+                    step = -step if step <= -down else max(down, up, key=abs)
             other = x.copy()
             other[i] += step
             derivatives.append({name: (value - state[name]) / step for name, value in self.evaluate(other).items()})
@@ -306,6 +343,11 @@ class MinimumDragTrim(BaseSolver):
                 airfoils[i_surf][i_n] = self.data.aero.data_dict['airfoil_distribution'][i_elem, i_node_in_elem]
         return [self.data.aero.polars[i] for i in np.hstack(airfoils)]
 
+    @property
+    def least_gain(self):
+        """Smallest difference in the drag that counts"""
+        return 0.1 * self.settings['force_tolerance']
+
     def is_trimmed(self, state):
         tolerances = [self.settings['force_tolerance']] * 2 + [self.settings['moment_tolerance']]
         return bool(np.all(np.abs(state['residual']) < tolerances))
@@ -321,21 +363,34 @@ class MinimumDragTrim(BaseSolver):
         columns[0, 0] = 1.
         columns[1:-1, 1] = [name in self.settings['trim_surfaces'] for name in self.names]
         columns[-1, 2] = 1.
+        if self.model.trim_effect(self.model.jacobian['residual'], columns) < 1e-6:
+            raise RuntimeError('MinimumDragTrim: the trim_surfaces cannot trim the aircraft')
         for _ in range(self.settings['max_iter']):
             x = self.model.trim(columns)
             state = self.evaluate(x)
-            self.model.move(x, state)
+            self.model.move(x, state, columns)
             if self.is_trimmed(state):
                 return x, state
         raise RuntimeError('MinimumDragTrim: no trim of the reference in {} iterations, residuals {}'.format(
             self.settings['max_iter'], state['residual']))
 
-    def is_allowed(self, x):
-        return bool(np.all(x[1:-1] >= self.bounds[:, 0] - 1e-6) and np.all(x[1:-1] <= self.bounds[:, 1] + 1e-6))
+    def excess(self, x):
+        """Largest distance of a deflection from its bounds"""
+        return max(np.max(self.bounds[:, 0] - x[1:-1]), np.max(x[1:-1] - self.bounds[:, 1]), 0.)
 
-    def find_trim(self, x):
+    def is_allowed(self, solution):
+        """Whether a solution is within the bounds and all its sections are inside their polars"""
+        x, state = solution
+        return bool(self.excess(x) <= 1e-6 and state.get('in_range', 1.) > 0.)
+
+    def find_trim(self, x, group=None):
         """
         Trim close to a point
+
+        Args:
+            x (np.array): Variables
+            group (int): Variable of the group that trims. It stays close to its bounds. By default, see
+                :func:`DragModel.nearest_trim`
 
         Returns:
             tuple: Variables and state
@@ -345,8 +400,10 @@ class MinimumDragTrim(BaseSolver):
             self.model.move(x, state)
             if self.is_trimmed(state):
                 return x, state
-            x = self.model.nearest_trim()
-        raise RuntimeError('MinimumDragTrim: no trim in {} iterations, residuals {}'.format(
+            x = self.model.nearest_trim() if group is None else self.model.trim_with(group)
+            if group is not None and self.excess(x) > self.settings['angle_step']:
+                break
+        raise NoTrim('MinimumDragTrim: no trim in {} iterations, residuals {}'.format(
             self.settings['max_iter'], state['residual']))
 
     def minimise_drag(self):
@@ -363,29 +420,114 @@ class MinimumDragTrim(BaseSolver):
         tolerance = self.settings['angle_tolerance']
         best = model.x, model.state
         radius = np.inf
-        n_outside = 0
+        n_outside, excess = 0, self.excess(model.x)
         for _ in range(self.settings['max_iter']):
             x = model.minimum_drag(radius)
-            if self.is_allowed(best[0]):
+            if self.is_allowed(best):
                 change = np.abs(x - best[0])[:-1].max()
                 gain = best[1]['drag'] - model.drag(x)
-                if min(change, radius) < tolerance or gain < 0.1 * self.settings['force_tolerance']:
+                if min(change, radius) < tolerance or gain < self.least_gain:
                     if radius < tolerance < change:
                         self.print('The model has a better solution, but SHARPy does not confirm it')
                     return best
             others = model.other_deflections()
-            trim = self.find_trim(x)
-            if not self.is_allowed(best[0]) and not self.is_allowed(trim[0]):
-                n_outside += 1
+            try:
+                trim = self.find_trim(x)
+            except NoTrim:
+                trim = None
+            is_allowed = trim is not None and self.is_allowed(trim)
+            if not self.is_allowed(best) and not is_allowed:
+                # the model can need several steps to a trim at a bound
+                new_excess = np.inf if trim is None else self.excess(trim[0])
+                n_outside = 0 if new_excess < 0.9 * excess else n_outside + 1
+                excess = min(excess, new_excess)
                 if n_outside == 3:
-                    raise RuntimeError('MinimumDragTrim: there is no trim within the bounds of the deflections')
-            if not self.is_allowed(best[0]) or (self.is_allowed(trim[0]) and trim[1]['drag'] < best[1]['drag']):
+                    raise RuntimeError('MinimumDragTrim: found no trim within the bounds of the deflections and inside '
+                                       'the polars')
+            if trim is not None and (not self.is_allowed(best) or
+                                     (is_allowed and trim[1]['drag'] < best[1]['drag'])):
                 best = trim
                 radius *= 2.
             else:
                 radius = 0.5 * min(radius, np.abs(x - best[0])[others].max(initial=0.))
                 model.move(*best)
         raise RuntimeError('MinimumDragTrim: no minimum in {} iterations'.format(self.settings['max_iter']))
+
+    def check_minimum(self, best):
+        """
+        Trims on both sides of a solution for each group, without the drag of the model
+
+        Args:
+            best (tuple): Variables and state
+
+        Returns:
+            tuple: The best solution, and whether the check ended
+        """
+        tolerance = self.settings['angle_tolerance']
+        step = max(0.5 * self.settings['angle_step'], tolerance)
+        for _ in range(self.settings['max_iter']):
+            start = best
+            for i in self.model.other_deflections():
+                for change in (step, -step):
+                    trim = self.trim_beside(best, i, change, step <= tolerance)
+                    if trim is not None and trim[1]['drag'] < best[1]['drag'] - self.least_gain:
+                        best = trim
+                        break
+            if best is start:
+                if step <= tolerance:
+                    return best, True
+                step = max(0.25 * step, tolerance)
+        return best, False
+
+    def trim_beside(self, best, i, change, is_last):
+        """
+        Trim with another deflection of one group, which is not used for the trim
+
+        The change is smaller if a bound is closer. If this is the bound of the group that trims, the others are tried too.
+
+        Args:
+            best (tuple): Variables and state of the trim at which the change starts
+            i (int): Variable of the group
+            change (float): Change of its deflection
+            is_last (bool): Try the change also if the group that trims is at its bound and leaves it in the model. The
+                derivatives of the model can have the wrong sign for a small change
+
+        Returns:
+            tuple: Variables and state of the trim with the least drag, or ``None`` if there is no trim within the bounds
+            and the polars
+        """
+        limits = self.bounds[i - 1] - best[0][i]
+        change = np.clip(change, min(limits[0], 0.), max(limits[1], 0.))
+        least_change = 0.01 * self.settings['angle_tolerance']
+        if abs(change) < least_change:
+            return None
+        x = best[0].copy()
+        x[i] += change
+        trims = []
+        groups = [j for j in self.model.dependent_deflections() if j != i]
+        for j in groups:
+            self.model.move(*best)
+            direction = self.model.trim_with(j, x) - best[0]
+            space = self.bounds[j - 1, int(direction[j] > 0.)] - best[0][j]
+            is_free = abs(space) >= abs(direction[j]) and space * direction[j] >= 0.
+            fraction = 1. if is_free else max(space / direction[j], 0.)
+            if fraction * abs(change) < least_change:
+                if not is_last:
+                    continue
+                fraction = 1.
+            for _ in range(3):
+                try:
+                    trim = self.find_trim(best[0] + fraction * direction, j)
+                except NoTrim:
+                    trim = None
+                if trim is not None and self.is_allowed(trim):
+                    trims.append(trim)
+                    break
+                # the model is not exact, or a section is outside its polar
+                fraction *= 0.5
+            if trims and is_free and j == groups[0]:
+                break
+        return min(trims, key=lambda trim: trim[1]['drag'], default=None)
 
     def print(self, text):
         if self.settings['print_info']:
@@ -410,9 +552,10 @@ class MinimumDragTrim(BaseSolver):
             return ''.join(',{:.10e}'.format(value) for value in values)
 
         with open(self.folder + 'trim.csv', 'w') as file:
-            file.write('case,' + header + '\n')
-            for name, point in (('reference', self.reference), ('optimum', self.optimum)):
-                file.write(name + row(*point) + '\n')
+            file.write('case,' + header + ',converged\n')
+            for name, point, converged in (('reference', self.reference, True),
+                                           ('optimum', self.optimum, self.converged)):
+                file.write(name + row(*point) + ',{:d}\n'.format(converged))
         with open(self.folder + 'iterations.csv', 'w') as file:
             file.write('solution,' + header + '\n')
             for i, point in enumerate(self.history):
@@ -461,7 +604,14 @@ class DragModel:
         # variables that can move, and typical residuals
         self.can_move = np.hstack((True, np.ptp(bounds, axis=1) > 0., True))
         self.residual_scale = np.linalg.norm((jacobian['residual'] * steps[:, None])[self.can_move], axis=0)
-        self.least_effect = self.trim_effect(jacobian['residual'])
+        for name, scale in zip(('force along x', 'force along z', 'pitching moment'), self.residual_scale):
+            if scale == 0.:
+                raise RuntimeError('MinimumDragTrim: the variables that can move have no effect on the ' + name)
+        self.initial_derivatives = jacobian['residual']
+        groups = self.dependent_deflections()
+        if not len(groups) or \
+                self.trim_effect(jacobian['residual'], np.eye(len(x))[:, [0, groups[0], -1]]) < 1e-6:
+            raise RuntimeError('MinimumDragTrim: the variables that can move cannot trim the aircraft')
         self.move(x, state)
         if polars is not None:
             used = state['pressure_area'] > 0.
@@ -469,13 +619,18 @@ class DragModel:
                                         state['deflection'][used], jacobian['deflection'][:, used], used)
             self.move(x, state)
 
-    def move(self, x, state):
+    def move(self, x, state, columns=None):
         """
         Move the model to another solution, where it is exact
 
         The derivatives of the residual with respect to the angles get a secant update (Broyden), because the drag makes
         the residual nonlinear. An update that takes away much of the control over the residual is left out. The other
         derivatives are kept.
+
+        Args:
+            x (np.array): Variables
+            state (dict): Solution
+            columns (np.array): Combinations of variables that also have to keep the control, see :func:`trim`
         """
         if self.x is not None:
             change = (x - self.x) / self.steps
@@ -483,7 +638,8 @@ class DragModel:
             if np.linalg.norm(change) > 1e-2:
                 error = state['residual'] - self.residual(x)
                 updated = self.jacobian['residual'] + np.outer(change / self.steps, error) / change.dot(change)
-                if self.trim_effect(updated) > 0.5 * self.least_effect:
+                if all(self.trim_effect(updated, used) > 0.5 * self.trim_effect(self.initial_derivatives, used)
+                       for used in ([None] if columns is None else [None, columns])):
                     self.jacobian['residual'] = updated
         self.x, self.state = x.copy(), state
         self.influence = self.wake_influence(state['edges'])
@@ -496,10 +652,13 @@ class DragModel:
         self.offset = 0.
         self.offset = state['drag'] - self.drag(x)
 
-    def trim_effect(self, derivatives):
-        """Smallest change of the residual that a step of the variables can give in any direction, without dimension"""
+    def trim_effect(self, derivatives, columns=None):
+        """
+        Smallest change of the residual, in any direction, that a step can give, without dimension. The step is in the
+        variables that can move, or in the combinations of variables in the columns
+        """
         scaled = derivatives * self.steps[:, None] / self.residual_scale
-        return np.linalg.svd(scaled[self.can_move], compute_uv=False)[-1]
+        return np.linalg.svd(scaled[self.can_move] if columns is None else columns.T.dot(scaled), compute_uv=False)[-1]
 
     def wake_influence(self, edges):
         parts = np.split(edges, np.cumsum(np.array(self.n_strips) + 1)[:-1], axis=1)
@@ -523,14 +682,16 @@ class DragModel:
             drag = drag + np.sum(pressure_area * self.sections.drag_coefficient(cl, deflection), axis=0)
         return drag
 
-    def trim(self, columns):
+    def trim(self, columns, x=None):
         """
         Trim with three combinations of variables
 
         Args:
             columns (np.array): The three combinations in the columns
+            x (np.array): Point at which the trim starts. By default, the solution of the model
         """
-        return self.x - columns.dot(np.linalg.solve(self.jacobian['residual'].T.dot(columns), self.state['residual']))
+        x = self.x if x is None else x
+        return x - columns.dot(np.linalg.solve(self.jacobian['residual'].T.dot(columns), self.residual(x)))
 
     def dependent_deflections(self):
         """
@@ -542,16 +703,22 @@ class DragModel:
         effect = derivatives[:, 1:-1] - others.dot(np.linalg.lstsq(others, derivatives[:, 1:-1], rcond=None)[0])
         effect = np.where(self.can_move[1:-1], np.linalg.norm(effect, axis=0), 0.)
         order = np.argsort(-effect, kind='stable')
-        return 1 + order[effect[order] > 0.01 * effect.max()]
+        return 1 + order[effect[order] > max(0.01 * effect.max(), 1e-12 * np.abs(derivatives).max())]
 
     def other_deflections(self):
         return np.setdiff1d(np.arange(1, len(self.x) - 1), self.dependent_deflections()[0])
+
+    def trim_with(self, group, x=None):
+        """
+        Trim with the angle of attack, the thrust and the group with this index in the variables. See :func:`trim`
+        """
+        return self.trim(np.eye(len(self.x))[:, [0, group, -1]], x)
 
     def nearest_trim(self):
         """
         Trim with one group of control surfaces, with the largest effect if the deflection stays within the bounds
         """
-        trims = [self.trim(np.eye(len(self.x))[:, [0, i, -1]]) for i in self.dependent_deflections()]
+        trims = [self.trim_with(i) for i in self.dependent_deflections()]
         for x in trims:
             if np.all(x[1:-1] >= self.bounds[:, 0] - 1e-9) and np.all(x[1:-1] <= self.bounds[:, 1] + 1e-9):
                 return x
@@ -600,9 +767,12 @@ class DragModel:
 
         if not len(free):
             return point(np.zeros(0))
+        # not exactly at a bound, because SciPy can find it outside after rounding
+        margin = 1e-9 * (upper - lower)
         best = scipy.optimize.differential_evolution(
-            objective, list(zip(lower, upper)), x0=np.clip(self.x[free], lower, upper), seed=0, popsize=20, maxiter=300,
-            tol=1e-10, atol=1e-7 * abs(self.state['drag']), polish=False, vectorized=True, updating='deferred').x
+            objective, list(zip(lower, upper)), x0=np.clip(self.x[free], lower + margin, upper - margin), seed=0,
+            popsize=20, maxiter=300, tol=1e-10, atol=1e-7 * abs(self.state['drag']), polish=False, vectorized=True,
+            updating='deferred').x
         for size in (2e-3, 2e-4):
             # to the side with more space
             step = np.minimum(size, 0.5 * (upper - lower)) * np.where(best > 0.5 * (lower + upper), -1., 1.)

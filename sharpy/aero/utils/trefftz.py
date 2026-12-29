@@ -108,8 +108,11 @@ def wake_influence(trailing_edges, min_distance=np.exp(-2.)):
 
 def interaction_error(trailing_edges, circulation, rho):
     """
-    Estimate of the error in the drag from :func:`wake_influence` if vortices almost coincide with the ends of strips of
-    another surface: the change without the minimum distance
+    Estimate of the error in the drag from :func:`wake_influence` if the vortices of two surfaces are close to each other
+
+    It is the sum of two parts. The first one is the change without the minimum distance, if vortices almost coincide with
+    the ends of strips. The second one is the drag of the parts of the circulation for which the matrix gives a negative
+    drag. This is not physical, but it is possible if the strips are wider than the distance between the surfaces.
 
     Args:
         trailing_edges (list(np.array)): See :func:`wake_influence`
@@ -117,10 +120,15 @@ def interaction_error(trailing_edges, circulation, rho):
         rho (float): Density
 
     Returns:
-        float: Absolute value of the error
+        float: Absolute value of the error. Infinite if a vortex is in the middle of a strip
     """
     gamma = np.hstack(circulation)
-    return rho * abs(gamma.dot(wake_influence(trailing_edges) - wake_influence(trailing_edges, 1e-9)).dot(gamma))
+    influence = wake_influence(trailing_edges)
+    if not np.all(np.isfinite(influence)):
+        return np.inf
+    change = abs(gamma.dot(influence - wake_influence(trailing_edges, 1e-9)).dot(gamma))
+    values, vectors = np.linalg.eigh(0.5 * (influence + influence.T))
+    return rho * (change - np.minimum(values, 0.).dot(vectors.T.dot(gamma) ** 2))
 
 
 def wake_forces(edges, circulation, rho, speed, influence=None):

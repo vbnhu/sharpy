@@ -63,7 +63,7 @@ def fuselage_settings(geometry_file, fem_file, rho, kinematic_viscosity, velocit
             distance = np.abs(coordinates[surface, 1])
             radius = half_width_at_wing
         else:
-            # elliptic cross-section at the root of the tail, which is on the axis
+            # elliptic cross-section at the root of the tail, which is on the axis. The sweep of the tail is neglected
             distance = np.hypot(*coordinates[surface, 1:].T)
             x_root = coordinates[surface[0], 0] - coordinates[nodes[0], 0]
             y, z = np.abs(coordinates[surface[-1], 1:]) / distance[-1]
