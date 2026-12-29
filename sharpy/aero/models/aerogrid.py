@@ -123,8 +123,10 @@ class Aerogrid(Grid):
             self.polars = []
             nairfoils = np.amax(self.data_dict['airfoil_distribution']) + 1
             for iairfoil in range(nairfoils):
-                new_polar = ap.Polar()
-                new_polar.initialise(data_dict['polars'][str(iairfoil)])
+                polar_data = data_dict['polars'][str(iairfoil)]
+                # a group with several polars, or one table
+                new_polar = ap.FlapPolar() if isinstance(polar_data, dict) else ap.Polar()
+                new_polar.initialise(polar_data)
                 self.polars.append(new_polar)
 
     def output_info(self):
@@ -174,6 +176,9 @@ class Aerogrid(Grid):
         # Define first_twist for backwards compatibility
         if 'first_twist' not in self.data_dict:
             self.data_dict['first_twist'] = [True] * self.data_dict['surface_m'].shape[0]
+
+        for name in ('strip_chord', 'strip_deflection', 'strip_flap_chord'):
+            setattr(aero_tstep, name, [np.zeros(self.dimensions[i_surf, 1] + 1) for i_surf in range(self.n_surf)])
 
         # one surface per element
         for i_elem in range(self.n_elem):
@@ -314,6 +319,18 @@ class Aerogrid(Grid):
                                    initial_strip_z_rot=self.initial_strip_z_rot[i_elem, i_local_node],
                                    orientation_in=self.aero_settings['freestream_dir'],
                                    calculate_zeta_dot=True))
+
+                # chord and flap of this strip, for the airfoil polars. A control surface over the whole chord is not a flap
+                strip_deflection, strip_flap_chord = 0., 0.
+                if control_surface_info is not None and 0 < control_surface_info['chord'] < node_info['M']:
+                    strip = aero_tstep.zeta[i_surf][:, :, i_n]
+                    hinge = node_info['M'] - control_surface_info['chord']
+                    flap_chord = np.linalg.norm(strip[:, -1] - strip[:, hinge])
+                    strip_deflection = control_surface_info['deflection']
+                    strip_flap_chord = flap_chord / (flap_chord + np.linalg.norm(strip[:, hinge] - strip[:, 0]))
+                aero_tstep.strip_chord[i_surf][i_n] = node_info['chord']
+                aero_tstep.strip_deflection[i_surf][i_n] = strip_deflection
+                aero_tstep.strip_flap_chord[i_surf][i_n] = strip_flap_chord
         # set junction boundary conditions for later phantom cell creation in UVLM
         if "junction_boundary_condition" in self.data_dict:
             if np.any(self.data_dict["junction_boundary_condition"] >= 0):

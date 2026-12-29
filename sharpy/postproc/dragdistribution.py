@@ -44,6 +44,12 @@ class DragDistribution(BaseSolver):
           row of the grid, a quarter of a panel behind the leading edge. The width is seen along the flow.
         * ``<text_file_name>_wake_ts<n>.csv``: edges in the Trefftz plane, circulation and forces of each wake strip
 
+    If the solver corrects the forces with ``PolarCorrection``, the drag of the airfoil polars is written too: its total
+    in wind axes (``viscous``), the sum with the wake values (``wake_viscous``), and at each station the viscous drag, the
+    lift and drag coefficients of the section, its Reynolds number and flap deflection (rad), and whether the values are
+    inside the range of the polars (1) or not (0). The drag coefficient of the aircraft is then the one of
+    ``wake_viscous``.
+
     After a time-domain solution, the first time step is left out: it is the initial condition, which comes from another
     solver or has no solution. With ``quasi_steady`` on, the wake value is that of the steady flow at each instant.
 
@@ -53,11 +59,11 @@ class DragDistribution(BaseSolver):
         flow. It does not vanish as the grid is refined. It is usually negligible for the lift of an aircraft, but not
         for a small side force.
 
-        The forces are those of the UVLM: they include neither the corrections from polars nor viscous drag, nor the
-        forces on nonlifting bodies. The forces on the lattice also lack those of the vertices that the UVLM is told to
-        ignore (``ignore_first_x_nodes_in_force_calculation``), the wake values do not. The distributions along the span
-        of the lattice drag and of the wake drag are different by nature (for example on swept wings or with several
-        surfaces). Only their totals can be compared.
+        The forces are those of the UVLM. They do not include the forces on nonlifting bodies. The viscous drag is
+        separate, and a lift corrected with polars is not included. The forces on the lattice also lack those of the
+        vertices that the UVLM is told to ignore (``ignore_first_x_nodes_in_force_calculation``), the wake values do
+        not. The distributions along the span of the lattice drag and of the wake drag are different by nature (for
+        example on swept wings or with several surfaces). Only their totals can be compared.
     """
     solver_id = 'DragDistribution'
     solver_classification = 'post-processor'
@@ -108,6 +114,7 @@ class DragDistribution(BaseSolver):
         self.folder = None
         self.caller = None
         self.aero_settings = None
+        self.with_polars = False
 
     def initialise(self, data, custom_settings=None, caller=None, restart=False):
         self.data = data
@@ -132,9 +139,12 @@ class DragDistribution(BaseSolver):
             solvers = {'caller': self.caller}
         for solver in reversed(list((solvers or {}).values())):
             settings = solver.settings
+            # the viscous drag of a previous solver may still be stored in the time step
+            self.with_polars = settings.get('correct_forces_method') == 'PolarCorrection'
             for nested in ('solver_settings', 'aero_solver_settings'):
                 if isinstance(settings.get(nested), dict):
                     settings = settings[nested]
+                    self.with_polars |= settings.get('correct_forces_method') == 'PolarCorrection'
             if 'velocity_field_generator' in settings and 'rho' in settings:
                 return settings
         raise KeyError('DragDistribution needs the solution of StaticUvlm or StepUvlm')
@@ -210,7 +220,15 @@ class DragDistribution(BaseSolver):
         if warning:
             wake_strips = [np.full((3, len(gamma)), np.nan) for gamma in circulation]
 
-        return {'speed': np.linalg.norm(flow),
+        polars = dict()
+        if self.with_polars and 'viscous_drag' in aero_tstep.postproc_node:
+            viscous = [axes.dot(force) for force in aero_tstep.postproc_node['viscous_drag']]
+            polars = {'viscous_station_forces': viscous,
+                      'viscous_forces': sum(force.sum(axis=1) for force in viscous),
+                      'section_polar': aero_tstep.postproc_node['section_polar']}
+
+        return {**polars,
+                'speed': np.linalg.norm(flow),
                 'wind_axes': axes,
                 'station_position': [aero_tstep.zeta[i][:, 0, :].copy() for i in surfaces],
                 'station_width': widths,
@@ -281,13 +299,24 @@ class DragDistribution(BaseSolver):
 
         totals = [(str(i), force) for i, force in enumerate(results['surface_forces'])]
         totals += [('total', results['total_forces']), ('wake', results['wake_forces'])]
+        with_polars = 'viscous_forces' in results
+        if with_polars:
+            totals += [('viscous', results['viscous_forces']),
+                       ('wake_viscous', results['wake_forces'] + results['viscous_forces'])]
         write('totals', 'surface,drag,side,lift,cd,cy,cl',
               [(label, np.append(force, force * coefficient)) for label, force in totals])
 
         surfaces = range(len(results['station_forces']))
-        write('stations', 'surface,station,x,y,z,width,drag,side,lift',
+
+        def polar_values(i, j):
+            if not with_polars:
+                return []
+            return np.append(results['viscous_station_forces'][i][0, j], results['section_polar'][i][:, j])
+
+        write('stations', 'surface,station,x,y,z,width,drag,side,lift' +
+              ',viscous_drag,section_cl,section_cd,reynolds,flap,in_range' * with_polars,
               [('{},{}'.format(i, j), np.hstack((results['station_position'][i][:, j], results['station_width'][i][j],
-                                                 results['station_forces'][i][:, j])))
+                                                 results['station_forces'][i][:, j], polar_values(i, j))))
                for i in surfaces for j in range(results['station_forces'][i].shape[1])])
         write('wake', 'surface,strip,side_1,up_1,side_2,up_2,circulation,drag,side,lift',
               [('{},{}'.format(i, j), np.hstack((results['wake_edges'][i][:, j], results['wake_edges'][i][:, j + 1],
@@ -302,3 +331,5 @@ class DragDistribution(BaseSolver):
             cout.cout_wrap('No induced drag from the wake: ' + results['wake_warning'], 3)
         else:
             cout.cout_wrap('Induced drag from the wake: {:.4g}'.format(results['wake_forces'][0]), 1)
+        if 'viscous_forces' in results:
+            cout.cout_wrap('Viscous drag from the polars: {:.4g}'.format(results['viscous_forces'][0]), 1)

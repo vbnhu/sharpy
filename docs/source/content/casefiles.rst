@@ -321,6 +321,23 @@ Item by item:
     should be included for each airfoil defined. Each entry consists of a 4-column table. The first column corresponds
     to the angle of attack (in radians) and then the ``C_L``, ``C_D`` and ``C_M``.
 
+    If the polars depend on the deflection of a trailing edge flap or on the Reynolds number, the entry of the airfoil
+    is a group instead of a table, with the following arrays:
+
+    * ``aoa [n_aoa]``: angles of attack in radians, in increasing order. They refer to the chord without deflection.
+
+    * ``deflection [n_deflection]``: flap deflections in radians, in increasing order. Positive with the trailing edge
+      down, as for the control surfaces.
+
+    * ``reynolds [n_reynolds]``: Reynolds numbers, in increasing order.
+
+    * ``cl``, ``cd`` and ``cm`` ``[n_reynolds, n_deflection, n_aoa]``: coefficients based on the chord without deflection,
+      with the moment about the quarter chord. Points without a solution are ``nan``.
+
+    The chord of the flap in the polars has to be the one of the control surface in the grid. A strip without a control
+    surface uses the deflection zero. One deflection or one Reynolds number is enough if there is no dependency.
+    See :class:`sharpy.generators.polaraeroforces.PolarCorrection`.
+
 Multibody file
 --------------
 

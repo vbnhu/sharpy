@@ -425,6 +425,11 @@ class AeroTimeStepInfo(TimeStepInfo):
           in the local A FoR of each body. Always ``True`` for single-body simulations. Currently not used.
 
         control_surface_deflection (np.ndarray): Deflection of the control surfaces, in `rad` and if fitted.
+        strip_chord (list(np.ndarray)): Chord of the section without flap deflection ``[n_surf][spanwise nodes]``
+        strip_deflection (list(np.ndarray)): Flap deflection that the grid has at each spanwise node, in `rad`. Zero
+          without a flap and for control surfaces that rotate the complete section ``[n_surf][spanwise nodes]``
+        strip_flap_chord (list(np.ndarray)): Flap chord divided by the chord of the section
+          ``[n_surf][spanwise nodes]``
 
     Args:
         dimensions (np.ndarray): Matrix defining the dimensions of the vortex grid on solid surfaces
@@ -493,6 +498,9 @@ class AeroTimeStepInfo(TimeStepInfo):
         self.flag_zeta_phantom = np.zeros((1, self.n_surf),
                                             dtype=ct.c_int)
         self.control_surface_deflection = np.array([])
+        self.strip_chord = [np.zeros(dimensions[i_surf, 1] + 1) for i_surf in range(self.n_surf)]
+        self.strip_deflection = [np.zeros(dimensions[i_surf, 1] + 1) for i_surf in range(self.n_surf)]
+        self.strip_flap_chord = [np.zeros(dimensions[i_surf, 1] + 1) for i_surf in range(self.n_surf)]
 
     def copy(self):
         return self.create_placeholder(AeroTimeStepInfo(self.dimensions, self.dimensions_star))
@@ -524,6 +532,10 @@ class AeroTimeStepInfo(TimeStepInfo):
             copied.wake_conv_vel[i_surf] = self.wake_conv_vel[i_surf].astype(dtype=ct.c_double, copy=True, order='C')
 
         copied.control_surface_deflection = self.control_surface_deflection.astype(dtype=ct.c_double, copy=True)
+        for name in ('strip_chord', 'strip_deflection', 'strip_flap_chord'):
+            # not in the restart files of previous versions. They are set with the next grid
+            if hasattr(self, name):
+                setattr(copied, name, [values.copy() for values in getattr(self, name)])
 
         # phantom panel flags
         copied.flag_zeta_phantom = self.flag_zeta_phantom.astype(dtype=ct.c_int, copy=True, order='C')

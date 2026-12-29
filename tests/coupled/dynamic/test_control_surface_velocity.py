@@ -6,6 +6,7 @@ import numpy as np
 import sharpy.utils.algebra as algebra
 from sharpy.aero.models.aerogrid import Aerogrid, generate_strip
 from sharpy.controllers.controlsurfacepidcontroller import ControlSurfacePidController
+from sharpy.utils.datastructures import AeroTimeStepInfo
 
 
 class TestControlSurfaceVelocity(unittest.TestCase):
@@ -76,7 +77,7 @@ class TestControlledSurfaceRate(unittest.TestCase):
     dt = 0.1
     initial_deflection = 0.05
 
-    def rate(self, previous, current, dt=dt):
+    def generate_grid(self, previous, current, dt=dt, cs_type=2, cs_chord=1):
         n_node = self.n_node
 
         def aero_tstep(deflection):
@@ -88,10 +89,10 @@ class TestControlledSurfaceRate(unittest.TestCase):
         grid.data_dict = {'aero_node': [True] * n_node,
                           'surface_distribution': [0],
                           'surface_m': np.array([4]),
-                          'control_surface': np.zeros((1, n_node), dtype=int),
-                          'control_surface_type': [2],
+                          'control_surface': np.array([[0] * (n_node - 1) + [-1]]),
+                          'control_surface_type': [cs_type],
                           'control_surface_deflection': [self.initial_deflection],
-                          'control_surface_chord': [1],
+                          'control_surface_chord': [cs_chord],
                           'chord': np.ones((1, n_node)),
                           'elastic_axis': np.full((1, n_node), 0.3),
                           'twist': np.zeros((1, n_node)),
@@ -107,6 +108,7 @@ class TestControlledSurfaceRate(unittest.TestCase):
         grid.dimensions = np.array([[4, n_node - 1]])
         grid.struct2aero_mapping = [[{'i_surf': 0, 'i_n': i}] for i in range(n_node)]
         grid.timestep_info = [aero_tstep(previous)]
+        grid.cs_generators = [lambda params: (0.3 * params['it'], 0.3 / self.dt)]
 
         beam = types.SimpleNamespace(num_node_elem=n_node,
                                      num_elem=1,
@@ -122,10 +124,13 @@ class TestControlledSurfaceRate(unittest.TestCase):
                                                 mb_dict=None,
                                                 mb_prescribed_dict=None)
 
+        tstep = aero_tstep(current)
         with mock.patch('sharpy.aero.models.aerogrid.generate_strip', wraps=generate_strip) as strip:
-            grid.generate_zeta_timestep_info(structure_tstep, aero_tstep(current), beam, grid.aero_settings,
-                                             it=1, dt=dt)
-        return strip.call_args_list[0][0][0]['control_surface']['deflection_dot']
+            grid.generate_zeta_timestep_info(structure_tstep, tstep, beam, grid.aero_settings, it=1, dt=dt)
+        return tstep, strip.call_args_list[0][0][0]['control_surface'].get('deflection_dot')
+
+    def rate(self, *args, **kwargs):
+        return self.generate_grid(*args, **kwargs)[1]
 
     def test_rate_from_last_time_step(self):
         self.assertAlmostEqual(self.rate([0.1], [0.2]), 1.)
@@ -137,6 +142,34 @@ class TestControlledSurfaceRate(unittest.TestCase):
 
     def test_no_rate_without_time_step(self):
         self.assertAlmostEqual(self.rate([0.1], [0.2], dt=None), 0.)
+
+    def test_deflection_of_the_strips(self):
+        """The stored deflection is the one of the grid for all types of control surfaces, positive with the edge down"""
+        for cs_type, deflection in ((0, self.initial_deflection), (1, 0.3), (2, 0.2), (2, -0.2)):
+            with self.subTest(cs_type=cs_type, deflection=deflection):
+                tstep, _ = self.generate_grid([0.1], [deflection], cs_type=cs_type)
+                np.testing.assert_allclose(tstep.strip_deflection[0], [deflection, deflection, 0.])
+                np.testing.assert_allclose(tstep.strip_flap_chord[0], [0.25, 0.25, 0.])
+                np.testing.assert_allclose(tstep.strip_chord[0], 1.)
+                np.testing.assert_allclose(tstep.zeta[0][2, -1] - tstep.zeta[0][2, 0],
+                                           [-0.25 * np.sin(deflection)] * 2 + [0.], atol=1e-12)
+
+        with self.subTest('Copy of the time step'):
+            tstep = AeroTimeStepInfo(np.array([[4, 2]]), np.array([[4, 2]]))
+            tstep.strip_deflection[0][:], tstep.strip_flap_chord[0][:] = 0.1, 0.2
+            copied = tstep.copy()
+            tstep.strip_deflection[0][:] = 0.
+            np.testing.assert_allclose(copied.strip_deflection[0], [0.1, 0.1, 0.1])
+            np.testing.assert_allclose(copied.strip_flap_chord[0], [0.2, 0.2, 0.2])
+
+        with self.subTest('Copy of a time step from a file of a previous version'):
+            for name in ('strip_chord', 'strip_deflection', 'strip_flap_chord'):
+                delattr(tstep, name)
+            np.testing.assert_allclose(tstep.copy().strip_deflection[0], [0., 0., 0.])
+
+        with self.subTest('Neither a surface that rotates the complete section nor one without panels is a flap'):
+            for cs_chord in (0, 4):
+                np.testing.assert_allclose(self.generate_grid([0.1], [0.2], cs_chord=cs_chord)[0].strip_deflection[0], 0.)
 
 
 class TestControlSurfacePidController(unittest.TestCase):

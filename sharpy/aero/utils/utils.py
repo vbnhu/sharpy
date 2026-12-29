@@ -96,6 +96,9 @@ def span_chord(i_node_surf, zeta):
     """
     Retrieve the local span and local chord
 
+    The span is perpendicular to the chord, such that ``span * chord`` is the area of the panels that contribute to the
+    node, also if the wing is swept.
+
     Args:
         i_node_surf (int): Node index in aerodynamic surface
         zeta (np.array): Aerodynamic surface coordinates ``(3 x n_chord x m_span)``
@@ -119,13 +122,13 @@ def span_chord(i_node_surf, zeta):
     # Define the span and the span direction
     dir_span = 0.5 * (zeta[:, 0, node_p] - zeta[:, 0, node_m])
 
-    span = np.linalg.norm(dir_span)
-    dir_span = algebra.unit_vector(dir_span)
-
     # Define the chord and the chord direction
     dir_chord = zeta[:, -1, i_node_surf] - zeta[:, 0, i_node_surf]
     chord = np.linalg.norm(dir_chord)
     dir_chord = algebra.unit_vector(dir_chord)
+
+    span = np.linalg.norm(algebra.cross3(dir_chord, dir_span))
+    dir_span = algebra.unit_vector(dir_span)
 
     return dir_span, span, dir_chord, chord
 

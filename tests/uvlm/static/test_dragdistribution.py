@@ -3,6 +3,7 @@ import shutil
 import types
 import unittest
 
+import h5py as h5
 import numpy as np
 
 import sharpy.aero.utils.trefftz as trefftz
@@ -128,13 +129,20 @@ class TestDragDistribution(unittest.TestCase):
     alpha = 0.1
     u_inf = 10.
     rho = 1.225
+    viscosity = 2e-5
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.route, ignore_errors=True)
 
-    def run_case(self, name, pitch=0., yaw=0., flow=(1., 0., 0.), u_inf=u_inf, rbm_vel_g=(0.,) * 6, mstar=1):
-        """Swept and banked wing in two surfaces, and the files of the postprocessor"""
+    def run_case(self, name, pitch=0., yaw=0., flow=(1., 0., 0.), u_inf=u_inf, rbm_vel_g=(0.,) * 6, mstar=1,
+                 flaps=None):
+        """
+        Swept and banked wing in two surfaces, and the files of the postprocessor
+
+        With the deflections of a flap on the outer half of each surface, ``StaticCoupled`` corrects the forces with
+        polars that have the drag coefficient ``flap_drag``
+        """
         route = self.route + name
         os.makedirs(route, exist_ok=True)
         wing = wings.FlyingWing(M=4, N=20, Mstar_fact=1, u_inf=self.u_inf, alpha=pitch, aspect_ratio=8, rho=self.rho,
@@ -157,11 +165,43 @@ class TestDragDistribution(unittest.TestCase):
             'StaticUvlm': {'horseshoe': mstar == 1, 'rho': self.rho, 'rbm_vel_g': list(rbm_vel_g),
                            'velocity_field_generator': 'SteadyVelocityField', 'velocity_field_input': velocity},
             'DragDistribution': {'S_ref': 2.}}
+        if flaps is not None:
+            self.add_flaps(route + '/' + name + '.aero.h5', flaps)
+            settings['SHARPy']['flow'][2] = 'StaticCoupled'
+            settings['StaticCoupled'] = {
+                'structural_solver': 'NonLinearStatic', 'structural_solver_settings': {'gravity_on': 'off'},
+                'aero_solver': 'StaticUvlm', 'aero_solver_settings': settings.pop('StaticUvlm'),
+                'tolerance': 1e-10, 'relaxation_factor': 0., 'correct_forces_method': 'PolarCorrection',
+                'correct_forces_settings': {'cd_from_cl': 'on', 'kinematic_viscosity': self.viscosity}}
         wing.settings_to_config(settings)
         data = sharpy.sharpy_main.main(['', route + '/' + name + '.sharpy'])
+        self.data = data
         files = route + '/output/' + name + '/dragdistribution/dragdistribution_{}_ts0.csv'
         return data.aero.timestep_info[-1], {file: np.genfromtxt(files.format(file), delimiter=',', names=True)
                                              for file in ('totals', 'stations', 'wake')}
+
+    def flap_drag(self, deflection, reynolds):
+        return 0.01 + 0.05 * deflection + 0.002 * np.log(reynolds / 1e5)
+
+    def add_flaps(self, file, flaps):
+        with h5.File(file, 'r+') as h5file:
+            surface = h5file['surface_distribution'][:]
+            y = h5file['chord'].shape[0] // 2
+            control_surface = np.full(h5file['chord'].shape, -1)
+            for i_surf, elements in enumerate((np.arange(y // 2, y), np.arange(y, y + y // 2))):
+                self.assertTrue(np.all(surface[elements] == i_surf))
+                control_surface[elements] = i_surf
+            for name, value in (('control_surface', control_surface), ('control_surface_type', [0, 0]),
+                                ('control_surface_deflection', flaps), ('control_surface_chord', [1, 1])):
+                del h5file[name]
+                h5file[name] = value
+            aoa, deflection, reynolds = np.linspace(-0.5, 0.5, 11), np.array([-0.1, 0., 0.2]), np.array([1e5, 1e6])
+            for airfoil in h5file['airfoils']:
+                polar = h5file.create_group('polars/' + airfoil)
+                polar['aoa'], polar['deflection'], polar['reynolds'] = aoa, deflection, reynolds
+                polar['cl'] = np.tile(2. * np.pi * aoa, (2, 3, 1))
+                polar['cd'] = self.flap_drag(deflection[:, np.newaxis], reynolds[:, np.newaxis, np.newaxis]) + 0. * aoa
+                polar['cm'] = np.zeros((2, 3, 11))
 
     @staticmethod
     def rows(table, names=('drag', 'side', 'lift')):
@@ -198,6 +238,62 @@ class TestDragDistribution(unittest.TestCase):
             other = self.rows(self.run_case('moving', pitch=self.alpha, u_inf=0.,
                                             rbm_vel_g=(-self.u_inf, 0., 0., 0., 0., 0.))[1]['totals'])[-2:]
             np.testing.assert_allclose(other, [total, wake], rtol=1e-5, atol=1e-6)
+
+    def test_viscous_drag(self):
+        """Flaps in opposite directions. The drag of the polars is separate from the one of the UVLM"""
+        flaps = [0.1, -0.05]
+        tstep, tables = self.run_case('flaps', pitch=self.alpha, flaps=flaps)
+        stations, totals = tables['stations'], tables['totals']
+        reynolds = self.u_inf * 1. / self.viscosity
+
+        for i_surf, (zeta, deflection) in enumerate(zip(tstep.zeta, flaps)):
+            rows = stations[stations['surface'] == i_surf]
+            with self.subTest('Deflection of the grid', i_surf=i_surf):
+                outer = np.abs(rows['y']) > 0.6 * np.abs(rows['y']).max()
+                inner = np.abs(rows['y']) < 0.4 * np.abs(rows['y']).max()
+                np.testing.assert_allclose(rows['flap'][outer], deflection)
+                np.testing.assert_allclose(rows['flap'][inner], 0.)
+                # the last panel turns to the lower side with a positive deflection. The airfoil has no camber
+                last, chord = zeta[:, -1] - zeta[:, -2], zeta[:, -2] - zeta[:, 0]
+                angle = np.arctan2(chord[2], np.hypot(chord[0], chord[1])) - np.arctan2(last[2], np.hypot(last[0], last[1]))
+                np.testing.assert_allclose(angle[outer], deflection, atol=2e-3)
+                np.testing.assert_allclose(angle[inner], 0., atol=1e-6)
+
+        with self.subTest('Drag of the sections'):
+            np.testing.assert_allclose(stations['reynolds'], reynolds, rtol=2e-3)
+            np.testing.assert_allclose(stations['section_cd'], self.flap_drag(stations['flap'], stations['reynolds']),
+                                       rtol=1e-6)
+            area = 0.
+            for zeta in tstep.zeta:
+                diagonals = zeta[:, 1:, 1:] - zeta[:, :-1, :-1], zeta[:, 1:, :-1] - zeta[:, :-1, 1:]
+                area += 0.5 * np.linalg.norm(np.cross(*diagonals, axis=0), axis=0).sum()
+            pressure = 0.5 * self.rho * self.u_inf ** 2
+            sections = stations['viscous_drag'] / stations['section_cd'] / pressure
+            self.assertAlmostEqual(sections.sum() / area, 1., delta=2e-3)
+            np.testing.assert_allclose(stations['in_range'], 1.)
+
+        with self.subTest('Totals'):
+            total, wake, viscous, both = self.rows(totals)[-4:]
+            np.testing.assert_allclose(total, sum(f[:3].sum(axis=(1, 2)) for f in tstep.forces), atol=1e-8)
+            np.testing.assert_allclose(viscous, [stations['viscous_drag'].sum(), 0., 0.], atol=1e-7)
+            np.testing.assert_allclose(both, wake + viscous, atol=1e-8)
+            self.assertAlmostEqual(wake[0] / total[0], 1., delta=0.05)
+
+        with self.subTest('Forces on the structure'):
+            struct_tstep = self.data.structure.timestep_info[-1]
+            forces = sum(algebra.crv2rotation(struct_tstep.psi[tuple(self.data.structure.node_master_elem[i])]).dot(force)
+                         for i, force in enumerate(struct_tstep.postproc_node['aero_steady_forces'][:, :3]))
+            np.testing.assert_allclose(struct_tstep.cga().dot(forces), total + viscous, atol=1e-6)
+
+    def test_viscous_drag_of_another_solver(self):
+        """The drag from the polars may remain in the time step from a previous solver"""
+        for settings, reference in (({'correct_forces_method': 'PolarCorrection'}, True), ({}, False),
+                                    ({'correct_forces_method': 'EfficiencyCorrection'}, False)):
+            postprocessor = DragDistribution()
+            aero_settings = {'velocity_field_generator': '', 'rho': 1.}
+            solver = self.solver({'solver_settings': {**settings, 'aero_solver_settings': aero_settings}})
+            self.assertEqual(postprocessor.find_aero_settings({'StaticTrim': solver}), aero_settings)
+            self.assertEqual(postprocessor.with_polars, reference)
 
     def test_sideslip(self):
         """Yawed body against flow from the side. The side force from the wake differs in terms of second order"""

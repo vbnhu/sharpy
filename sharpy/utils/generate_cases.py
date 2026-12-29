@@ -258,21 +258,22 @@ def get_aoacl0_from_camber(x, y):
     airfoil which camber line is defined by 'x' and 'y' coordinates
 
     Check Theory of wing sections. Abbott. pg 69
+
+    The integral is solved along the angle `theta`, with ``x = (1 - cos(theta))/2``. The camber line is measured from the
+    line between its ends, which adds its slope to the angle.
     """
 
     # Scale
     c = x[-1] - x[0]
     xc = (x - x[0])/c
-    yc = (y - y[0])/c
+    slope = (y[-1] - y[0])/c
+    yc = (y - y[0])/c - slope*xc
 
-    # Remove the first and last points that may give rise to problems
-    xc = xc[1:-1]
-    yc = yc[1:-1]
+    theta = np.arccos(np.clip(1. - 2.*xc, -1., 1.))
+    # the integrand tends to the slope at the trailing edge
+    integrand = np.append(yc[:-1]/(1. - xc[:-1]), yc[-2]/(1. - xc[-2]))
 
-    f1 = 1./(np.pi*(1-xc)*np.sqrt(xc*(1-xc)))
-    int = yc*f1
-
-    return -scipy.integrate.trapezoid(int, xc)
+    return slope - scipy.integrate.trapezoid(integrand, theta)/np.pi
 
 
 def get_mu0_from_camber(x, y):
@@ -286,16 +287,24 @@ def get_mu0_from_camber(x, y):
     # Scale
     c = x[-1] - x[0]
     xc = (x - x[0])/c
-    yc = (y - y[0])/c
+    yc = (y - y[0])/c - (y[-1] - y[0])/c*xc
 
-    # Remove the first and last points that may give rise to problems
-    xc = xc[1:-1]
-    yc = yc[1:-1]
+    # integral along the angle, with x = (1 - cos(theta))/2
+    theta = np.arccos(np.clip(1. - 2.*xc, -1., 1.))
 
-    f2 = (1. - 2*xc)/np.sqrt(xc*(1. - xc))
-    int = yc*f2
+    return scipy.integrate.trapezoid(yc*(1. - 2.*xc), theta)
 
-    return scipy.integrate.trapezoid(int, xc)
+
+def get_cm_from_camber(x, y):
+    """
+    Pitching moment coefficient about the quarter chord of a camber line, positive nose up, from thin airfoil theory
+
+    Check Theory of wing sections. Abbott. pg 69
+    """
+    # the slope of the line between the ends is an angle of attack, which gives no moment
+    aoa_cl0 = get_aoacl0_from_camber(x, y) - (y[-1] - y[0])/(x[-1] - x[0])
+
+    return 2.*get_mu0_from_camber(x, y) + 0.5*np.pi*aoa_cl0
 
 
 def list_methods(class_instance, print_info=True, clean=True):
