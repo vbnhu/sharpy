@@ -90,6 +90,7 @@ class StaticCoupled(BaseSolver):
         self.aero_solver = None
 
         self.previous_force = None
+        self.converged = False
 
         self.residual_table = None
 
@@ -272,6 +273,7 @@ class StaticCoupled(BaseSolver):
         return self.data
 
     def convergence(self, i_iter, i_step):
+        self.converged = False
         if i_iter == self.settings['max_iter'] - 1:
             cout.cout_wrap('StaticCoupled did not converge!', 0)
             # quit(-1)
@@ -317,6 +319,7 @@ class StaticCoupled(BaseSolver):
         if return_value is None:
             if np.abs(self.current_residual - self.previous_residual)/self.initial_residual < self.settings['tolerance']:
                 return_value = True
+                self.converged = True
             else:
                 self.previous_residual = self.current_residual
                 return_value = False

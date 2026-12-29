@@ -27,14 +27,26 @@ needs the file `fuselage_geometry.csv` of that model, and the model with the tai
 ```python
 import tflex_fuselage
 
-body, hidden_nodes = tflex_fuselage.fuselage_settings(geometry_file, fem_file, rho, kinematic_viscosity,
-                                                      velocity_field_input)
+body, hidden_wing = tflex_fuselage.fuselage_settings(geometry_file, fem_file, rho, kinematic_viscosity,
+                                                     velocity_field_input)
 settings['StaticCoupled']['runtime_generators'] = {'SlenderBodyForces': body}
-settings['StaticCoupled']['correct_forces_settings']['skip_nodes'] = hidden_nodes
+settings['StaticCoupled']['correct_forces_settings'].update(hidden_wing)
 ```
 
 This adds the friction and the pitching moment of the fuselage, and removes the profile drag of the wing and the tail inside it. The
 engine, the landing gear, gaps and the interference are not included. Add them as `drag_area` if you know them.
+
+### Minimum drag
+
+`minimum_drag.py` finds the trim of T-Flex with the least drag, with the solver `MinimumDragTrim`. It has 4 pairs of flaps,
+2 pairs of elevons and the thrust. The left and the right surfaces of a pair move together:
+
+```
+python minimum_drag.py <folder of the FLEXOP model> <output folder> --speeds 35 55 --case clean --source nfoil
+```
+
+The result, with the flaps at zero as a reference, is in `minimumdragtrim/trim.csv` in the output folder of each case. Compare
+the cases and the sources before you use a flap setting: the optimum depends on the transition.
 
 ## Data (`tflex_polars.h5`)
 

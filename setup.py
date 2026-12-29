@@ -133,7 +133,7 @@ setup(
         "numpy",
         "configobj",
         "h5py",
-        "scipy>=1.6",
+        "scipy>=1.9",
         "sympy",
         "matplotlib",
         "colorama",

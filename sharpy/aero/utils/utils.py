@@ -138,7 +138,7 @@ def find_aerodynamic_solver_settings(settings):
     Retrieves the settings of the first aerodynamic solver used in the solution ``flow``. 
     
     For coupled solvers, the aerodynamic solver is found in the aero solver settings. 
-    The StaticTrim solver can either contain a coupled or aero solver in its solver 
+    The StaticTrim and MinimumDragTrim solvers can either contain a coupled or aero solver in their solver
     settings (making it into a possible 3-level Matryoshka).
 
     Args:
@@ -148,10 +148,10 @@ def find_aerodynamic_solver_settings(settings):
         tuple: Aerodynamic solver settings
     """
     flow = settings['SHARPy']['flow']
-    for solver_name in ['StaticUvlm', 'StaticCoupled', 'StaticTrim', 'DynamicCoupled', 'StepUvlm']:
+    for solver_name in ['StaticUvlm', 'StaticCoupled', 'StaticTrim', 'MinimumDragTrim', 'DynamicCoupled', 'StepUvlm']:
         if solver_name in flow:
             aero_solver_settings = settings[solver_name]
-            if solver_name == 'StaticTrim':
+            if solver_name in ('StaticTrim', 'MinimumDragTrim'):
                 aero_solver_settings = aero_solver_settings['solver_settings']['aero_solver_settings']
             elif 'aero_solver' in settings[solver_name].keys():
                 aero_solver_settings = aero_solver_settings['aero_solver_settings']
