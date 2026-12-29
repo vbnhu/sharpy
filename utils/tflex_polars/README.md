@@ -19,6 +19,23 @@ airfoil indices of the public FLEXOP model (0 wing, 1 tail) and replaces the win
 line, for the thickness that decreases from 10% at the root to 8% at the tip. Write `aero.h5` again before you add another
 case or source. The settings contain the viscosity of air at sea level.
 
+### Fuselage
+
+`tflex_fuselage.py` gives the settings of the `SlenderBodyForces` generator for the fuselage of the public FLEXOP model. It
+needs the file `fuselage_geometry.csv` of that model, and the model with the tail and without the nonlifting body:
+
+```python
+import tflex_fuselage
+
+body, hidden_nodes = tflex_fuselage.fuselage_settings(geometry_file, fem_file, rho, kinematic_viscosity,
+                                                      velocity_field_input)
+settings['StaticCoupled']['runtime_generators'] = {'SlenderBodyForces': body}
+settings['StaticCoupled']['correct_forces_settings']['skip_nodes'] = hidden_nodes
+```
+
+This adds the friction and the pitching moment of the fuselage, and removes the profile drag of the wing and the tail inside it. The
+engine, the landing gear, gaps and the interference are not included. Add them as `drag_area` if you know them.
+
 ## Data (`tflex_polars.h5`)
 
 | | |
@@ -73,6 +90,6 @@ deliverable D5.6, and lightly smoothed. The other sections have the same camber 
 - The lift coefficient at a given angle of attack is 0.04 to 0.09 lower than in the public deliverable D3.2. Therefore,
   use `cd_from_cl`, which does not need the angle of attack. The pitching moment is the one of these polars. It changes
   the trim.
-- Gaps at the hinge, steps at the edges of the flaps, sweep, and the fuselage are not included.
+- Gaps at the hinge, steps at the edges of the flaps and sweep are not included.
 - Oil flow in flight (FLiPASED D3.6) shows transition close to the hinge on the upper side at the wing root. There are no
   measurements on the lower side.

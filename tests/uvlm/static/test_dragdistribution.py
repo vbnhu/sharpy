@@ -69,44 +69,64 @@ class TestTrefftz(unittest.TestCase):
         drag, _, lift = self.total([edge], [gamma])
         np.testing.assert_allclose(self.total([edge[::-1]], [gamma]), [drag, -lift, 0.], atol=1e-10)
 
-    def test_interaction_error(self):
+    def test_interaction(self):
         """Elliptic wing with a smaller tail that is close to its wake, against the drag with narrow strips"""
         def solution(n, height):
             wing, gamma_wing = self.elliptic(4 * n)
             tail, gamma_tail = self.elliptic(2 * n)
-            return [wing, 0.35 * tail + [[0.], [height]]], [gamma_wing, -0.3 * gamma_tail]
+            edges = [wing, 0.35 * tail + [[0.], [height]]]
+            return [np.vstack((0. * edge[0], edge)) for edge in edges], [gamma_wing, -0.3 * gamma_tail]
+
+        def drag(edges, gamma):
+            return trefftz.wake_forces([edge[1:] for edge in edges], gamma, self.rho, self.speed,
+                                       trefftz.wake_influence(edges))
 
         def interaction(n, height):
             edges, gamma = solution(n, height)
-            return self.total(edges, gamma)[0] - sum(self.total([edges[i]], [gamma[i]])[0] for i in range(2))
+            alone = sum(self.total([edge[1:]], [circulation])[0] for edge, circulation in zip(edges, gamma))
+            return sum(strips[0].sum() for strips in drag(edges, gamma)) - alone
 
-        for height, large in ((0.01, True), (0.3, False)):
+        for height in (0.002, 0.01, 0.3):
             with self.subTest(height):
-                edges, gamma = solution(10, height)
-                error = trefftz.interaction_error([np.vstack((0. * edge[0], edge)) for edge in edges], gamma, self.rho)
-                self.assertAlmostEqual(error, abs(interaction(10, height) - interaction(400, height)),
-                                       delta=0.03 * abs(interaction(400, height)))
-                self.assertEqual(error > 0.01 * self.total(edges, gamma)[0], large)
+                self.assertAlmostEqual(interaction(10, height) / interaction(400, height), 1., delta=0.015)
 
-        with self.subTest('Parallel surfaces are not connected'):
-            edges, gamma = solution(10, 0.002)
-            error = trefftz.interaction_error([np.vstack((0. * edge[0], edge)) for edge in edges], gamma, self.rho)
-            self.assertGreater(error, 0.01 * self.total(edges, gamma)[0])
+        for height, large in ((0., True), (0.01, False), (0.3, False)):
+            with self.subTest('Error', height=height):
+                edges, gamma = solution(10, height)
+                error = trefftz.interaction_error(edges, gamma, self.rho)
+                self.assertEqual(error > 0.01 * sum(strips[0].sum() for strips in drag(edges, gamma)), large)
 
         with self.subTest('Fin behind a wing in two halves, with the root at the same point of the projection'):
             wing, gamma_wing = self.elliptic(40)
             wing = np.vstack((0. * wing[0], wing))
             fin = np.array([np.full(11, 5.), np.zeros(11), np.linspace(0., 0.5, 11)])
-            error = trefftz.interaction_error([wing[:, :21], wing[:, 20:], fin],
-                                              [gamma_wing[:20], gamma_wing[20:], np.linspace(0.1, 0.01, 10)], self.rho)
-            self.assertLess(error, 1e-10)
+            edges = [wing[:, :21], wing[:, 20:], fin]
+            gamma = [gamma_wing[:20], gamma_wing[20:], np.linspace(0.1, 0.01, 10)]
+            self.assertLess(trefftz.interaction_error(edges, gamma, self.rho), 1e-10)
+            fin_alone = self.total([fin[1:]], gamma[2:])[0]
+            self.assertAlmostEqual(sum(strips[0].sum() for strips in drag(edges, gamma)),
+                                   self.total([wing[1:]], [gamma_wing])[0] + fin_alone)
 
         edge, gamma = self.elliptic(40)
         edge = np.vstack((0. * edge[0], edge))
         for offset, connected in (([0., 0., 0.], True), ([0., 1e-4, 0.], True), ([5., 1e-4, 0.], False)):
             with self.subTest('Two halves of a wing', offset=offset):
                 halves = [edge[:, :21], edge[:, 20:] + np.array(offset)[:, np.newaxis]]
-                self.assertEqual(trefftz.interaction_error(halves, [gamma[:20], gamma[20:]], 1.) == 0., connected)
+                midpoint = trefftz.drag_influence([half[1:] for half in halves])
+                self.assertEqual(np.array_equal(trefftz.wake_influence(halves), midpoint), connected)
+
+    def test_no_negative_drag(self):
+        """There is no circulation with a negative drag for two surfaces that are close to each other"""
+        edge = np.array([np.zeros(6), np.arange(6.), np.zeros(6)])
+        for side in (0., 0.2, 0.5):
+            for height in (0., 0.05, 0.11, 0.2, 1.):
+                for slope in (0., 0.3):
+                    with self.subTest(side=side, height=height, slope=slope):
+                        other = edge + np.array([[5.], [side], [height]])
+                        other[2] += slope * edge[1]
+                        influence = trefftz.wake_influence([edge, other])
+                        eigenvalues = np.linalg.eigvalsh(influence + influence.T)
+                        self.assertGreater(eigenvalues[0], -0.02 * eigenvalues[-1])
 
     def test_wind_axes(self):
         np.testing.assert_allclose(trefftz.wind_axes([3., 0., 0.]), np.eye(3))
@@ -136,12 +156,12 @@ class TestDragDistribution(unittest.TestCase):
         shutil.rmtree(cls.route, ignore_errors=True)
 
     def run_case(self, name, pitch=0., yaw=0., flow=(1., 0., 0.), u_inf=u_inf, rbm_vel_g=(0.,) * 6, mstar=1,
-                 flaps=None):
+                 flaps=None, body=None, skip_nodes=(), skip_fraction=()):
         """
         Swept and banked wing in two surfaces, and the files of the postprocessor
 
         With the deflections of a flap on the outer half of each surface, ``StaticCoupled`` corrects the forces with
-        polars that have the drag coefficient ``flap_drag``
+        polars that have the drag coefficient ``flap_drag``, except at ``skip_nodes``, and adds the forces of a ``body``
         """
         route = self.route + name
         os.makedirs(route, exist_ok=True)
@@ -172,7 +192,11 @@ class TestDragDistribution(unittest.TestCase):
                 'structural_solver': 'NonLinearStatic', 'structural_solver_settings': {'gravity_on': 'off'},
                 'aero_solver': 'StaticUvlm', 'aero_solver_settings': settings.pop('StaticUvlm'),
                 'tolerance': 1e-10, 'relaxation_factor': 0., 'correct_forces_method': 'PolarCorrection',
-                'correct_forces_settings': {'cd_from_cl': 'on', 'kinematic_viscosity': self.viscosity}}
+                'correct_forces_settings': {'cd_from_cl': 'on', 'kinematic_viscosity': self.viscosity,
+                                            'skip_nodes': list(skip_nodes), 'skip_fraction': list(skip_fraction)}}
+            if body is not None:
+                settings['StaticCoupled']['runtime_generators'] = {
+                    'SlenderBodyForces': {'rho': self.rho, 'velocity_field_input': velocity, **body}}
         wing.settings_to_config(settings)
         data = sharpy.sharpy_main.main(['', route + '/' + name + '.sharpy'])
         self.data = data
@@ -285,6 +309,47 @@ class TestDragDistribution(unittest.TestCase):
                          for i, force in enumerate(struct_tstep.postproc_node['aero_steady_forces'][:, :3]))
             np.testing.assert_allclose(struct_tstep.cga().dot(forces), total + viscous, atol=1e-6)
 
+    def test_body(self):
+        """Body along half of the wing, only to check that its forces get to the beam and to the files"""
+        body = {'nodes': [0, 1, 2], 'position': [0., 0.5, 1.], 'half_width': [0., 0.1, 0.], 'half_height': [0., 0.1, 0.],
+                'drag_area': 0.02, 'drag_area_node': 0}
+        reference = self.run_case('no_body', pitch=self.alpha, flaps=[0., 0.])[1]
+        tstep, tables = self.run_case('body', pitch=self.alpha, flaps=[0., 0.], body=body, skip_nodes=[0, 2],
+                                      skip_fraction=[1., 0.25])
+        rows = self.rows(tables['totals'])
+        wake, viscous, components, aircraft = rows[-8], rows[-7], rows[-5:-1], rows[-1]
+        np.testing.assert_allclose(aircraft, wake + viscous + components.sum(axis=0), atol=1e-8)
+        np.testing.assert_allclose(components[3], [0.02 * 0.5 * self.rho * self.u_inf ** 2, 0., 0.], atol=1e-8)
+        self.assertTrue(np.all(components[1:3, 0] > 0.))
+
+        with self.subTest('Forces on the structure'):
+            struct_tstep = self.data.structure.timestep_info[-1]
+            forces = sum(algebra.crv2rotation(struct_tstep.psi[tuple(self.data.structure.node_master_elem[i])]).dot(force)
+                         for i, force in enumerate(struct_tstep.steady_applied_forces[:, :3]))
+            lattice = sum(f[:3].sum(axis=(1, 2)) for f in tstep.forces)
+            np.testing.assert_allclose(struct_tstep.cga().dot(forces), lattice + viscous + components.sum(axis=0),
+                                       atol=1e-4)
+
+        with self.subTest('No viscous drag of the wing at the root'):
+            drag, reference_drag = (tables_['stations']['viscous_drag'] for tables_ in (tables, reference))
+            root = np.abs(tables['stations']['y']) < 1e-6
+            self.assertEqual(root.sum(), 2)
+            np.testing.assert_allclose(drag[root], 0.)
+            distance = np.abs(tables['stations']['y'] - struct_tstep.cga().dot(struct_tstep.pos[2])[1])
+            partial = distance == distance.min()
+            self.assertEqual(partial.sum(), 1)
+            np.testing.assert_allclose(drag[partial], 0.75 * reference_drag[partial], rtol=1e-3)
+            np.testing.assert_allclose(drag[~root & ~partial], reference_drag[~root & ~partial], rtol=1e-3)
+
+    def test_body_in_wind_axes(self):
+        tstep, struct = self.simple_solution()
+        tstep.u_ext[0][2] = 0.75 * self.u_inf
+        tstep.postproc_node = {'body_forces': np.array([[4., 0., 3.], [0., 1., 0.], [0., 0., 5.], [5., 0., 0.]])}
+        results = self.calculate(tstep, struct, with_body=True)
+        np.testing.assert_allclose(results['body_forces'], [[5., 0., 0.], [0., 1., 0.], [3., 0., 4.], [4., 0., -3.]],
+                                   atol=1e-12)
+        self.assertNotIn('body_forces', self.calculate(tstep, struct))
+
     def test_viscous_drag_of_another_solver(self):
         """The drag from the polars may remain in the time step from a previous solver"""
         for settings, reference in (({'correct_forces_method': 'PolarCorrection'}, True), ({}, False),
@@ -371,16 +436,16 @@ class TestDragDistribution(unittest.TestCase):
             for previous in (types.SimpleNamespace(for_vel=np.array([1., 0., 0., 0., 0., 0.])), None):
                 self.assertIn('accelerates', self.calculate(tstep, struct, previous=previous)['wake_warning'])
 
-        with self.subTest('two surfaces that almost touch, with opposite circulation'):
+        with self.subTest('two surfaces with vortices that coincide'):
             tstep, struct = self.simple_solution()
             for name in ('zeta', 'zeta_star', 'gamma', 'gamma_star', 'forces', 'dynamic_forces', 'u_ext', 'zeta_dot'):
                 getattr(tstep, name).append(getattr(tstep, name)[0].copy())
             tstep.n_surf = 2
             for grid in (tstep.zeta[1], tstep.zeta_star[1]):
-                grid[1:] += np.array([0.14, 0.01]).reshape(2, 1, 1)
+                grid[:2] += np.array([3., 2. / 3.]).reshape(2, 1, 1)
             for gamma in (tstep.gamma, tstep.gamma_star):
-                gamma[0][:], gamma[1][:] = 1., -1.
-            self.assertIn('too coarse', self.calculate(tstep, struct)['wake_warning'])
+                gamma[1] *= -1.
+            self.assertIn('coincide', self.calculate(tstep, struct)['wake_warning'])
 
         for settings, reason in (({'nonlifting_body_interactions': True}, 'nonlifting'),
                                  ({'rbm_vel_g': [0., 0., 0., 0., 0.1, 0.]}, 'rotates')):
@@ -488,11 +553,12 @@ class TestDragDistribution(unittest.TestCase):
                                       zeta_dot=[np.zeros((3, 2, 4))])
         return tstep, types.SimpleNamespace(for_vel=np.zeros(6), cga=lambda: np.eye(3))
 
-    def calculate(self, tstep, struct, flow_velocity=(), aero_settings=None, previous='same'):
+    def calculate(self, tstep, struct, flow_velocity=(), aero_settings=None, previous='same', with_body=False):
         postprocessor = DragDistribution()
         postprocessor.settings = {'S_ref': 1., 'tolerance': 1e-4, 'min_wake_length': 5., 'max_interaction_error': 0.01,
                                   'flow_velocity': flow_velocity}
         postprocessor.aero_settings = dict({'rho': self.rho}, **(aero_settings or {}))
+        postprocessor.with_body = with_body
         return postprocessor.calculate(struct, tstep, struct if previous == 'same' else previous)
 
 

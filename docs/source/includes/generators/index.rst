@@ -20,6 +20,7 @@ Dynamic Control Surface generators enable the user to prescribe a certain contro
 	./modifystructure/index
 	./polaraeroforces/index
 	./shearvelocityfield/index
+	./slenderbodyforces/index
 	./steadyvelocityfield/index
 	./straightwake/index
 	./trajectorygenerator/index

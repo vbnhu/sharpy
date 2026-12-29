@@ -120,6 +120,15 @@ class PolarCorrection(generator_interface.BaseGenerator):
     settings_default['skip_surfaces'] = []
     settings_description['skip_surfaces'] = 'Surfaces on which force correction is skipped.'
 
+    settings_types['skip_nodes'] = 'list(int)'
+    settings_default['skip_nodes'] = []
+    settings_description['skip_nodes'] = 'Nodes at which force correction is skipped, for example inside a fuselage.'
+
+    settings_types['skip_fraction'] = 'list(float)'
+    settings_default['skip_fraction'] = []
+    settings_description['skip_fraction'] = 'Fraction of the strip at each of the ``skip_nodes`` that is not corrected. ' \
+                                            'The whole strips if empty. The strip of a node reaches halfway to its ' \
+                                            'neighbours.'
 
     settings_types['aoa_cl0'] = 'list(float)'
     settings_default['aoa_cl0'] = []
@@ -170,6 +179,12 @@ class PolarCorrection(generator_interface.BaseGenerator):
 
         self.strips = self.find_strips(self.aero, self.structure)
 
+        skip_nodes, skip_fraction = self.settings['skip_nodes'], self.settings['skip_fraction']
+        if len(skip_fraction) not in (0, len(skip_nodes)) or any(not 0. <= value <= 1. for value in skip_fraction):
+            raise ValueError('PolarCorrection: skip_fraction needs one value between 0 and 1 for each of the skip_nodes')
+        self.corrected_fraction = {node: 1. - value for node, value in
+                                   zip(skip_nodes, skip_fraction if len(skip_fraction) else [1.] * len(skip_nodes))}
+
     def generate(self, **params):
         """
         Keyword Args:
@@ -211,7 +226,8 @@ class PolarCorrection(generator_interface.BaseGenerator):
 
         for inode in range(nnode):
             new_struct_forces[inode, :] = struct_forces[inode, :].copy()
-            if not data_dict['aero_node'][inode]:
+            corrected_fraction = self.corrected_fraction.get(inode, 1.)
+            if not data_dict['aero_node'][inode] or corrected_fraction == 0.:
                 continue
 
             ielem_master, inode_in_master = structure.node_master_elem[inode]
@@ -335,10 +351,10 @@ class PolarCorrection(generator_interface.BaseGenerator):
 
                 # the node keeps the forces of its other surfaces
                 c_bs_master = cgb_master.T.dot(c_gs)
-                new_struct_forces[inode, 0:3] += c_bs_master.dot(forces_s - uvlm_forces_s)
-                new_struct_forces[inode, 3:6] += c_bs_master.dot(moment_s - uvlm_moment_s)
+                new_struct_forces[inode, 0:3] += corrected_fraction * c_bs_master.dot(forces_s - uvlm_forces_s)
+                new_struct_forces[inode, 3:6] += corrected_fraction * c_bs_master.dot(moment_s - uvlm_moment_s)
 
-                sections['viscous_drag'][isurf][:, i_n] = cd * coef * dir_urel
+                sections['viscous_drag'][isurf][:, i_n] = corrected_fraction * cd * coef * dir_urel
                 sections['section_polar'][isurf][:, i_n] = cl, cd, reynolds, deflection, in_range
                 all_in_range = all_in_range and in_range
 

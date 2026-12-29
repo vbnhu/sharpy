@@ -37,8 +37,8 @@ def drag_influence(edges):
 
     The velocity induced by the trailing vortices is evaluated at the middle of each wake strip, as in the lattice. For
     smooth wakes and a given circulation, the error in the drag is of the order of the width of the strips. It can be
-    much larger, and the drag negative, if the vortices of one surface pass close to the strips of another one (see
-    :func:`interaction_error`).
+    much larger, and the drag negative, if the vortices of one surface pass close to the strips of another one:
+    :func:`wake_influence` avoids this.
 
     Args:
         edges (list(np.array)): Edges of the wake strips of each surface in the Trefftz plane, as arrays
@@ -61,45 +61,69 @@ def drag_influence(edges):
     return influence / (4. * np.pi)
 
 
-def interaction_error(trailing_edges, circulation, rho):
+def wake_influence(trailing_edges, min_distance=np.exp(-2.)):
     """
-    Error of the midpoint rule in the drag due to the influence of the surfaces on each other
+    Same matrix as :func:`drag_influence`, but with the exact influence of the surfaces on each other
 
     The flow of a vortex through a straight strip has an exact solution: it depends on the logarithm of the distances
-    from the vortex to the two ends of the strip. Surfaces that are connected, such as the two halves of a wing, are
-    left out: the vortices at their common edge cancel each other, at least in part, and must be treated in the same
-    way. A gap between the ends of two surfaces of less than 5% of the width of the strip is ignored.
+    from the vortex to the two ends of the strip. It is also good for strips that are wider than the distance between two
+    surfaces, unless a vortex almost coincides with the end of a strip. A minimum distance limits the influence there.
+    With the default value, a strip has the same influence on an identical strip at the same place as on itself, where
+    the midpoint rule is used. Surfaces that are connected, such as the two halves of a wing, are treated as one surface,
+    with the midpoint rule: the vortices at their common edge cancel each other, at least in part. A gap between the ends
+    of two surfaces of less than 5% of the width of the strip is ignored.
 
     Args:
         trailing_edges (list(np.array)): Trailing edge of each surface in wind axes (drag, side, lift), as arrays
             ``(3 x n_strips + 1)``
-        circulation (list(np.array)): Circulation of the strips of each surface at the trailing edge
-        rho (float): Density
+        min_distance (float): Lower limit for the distance between a vortex and the end of a strip, as a fraction of the
+            mean width of the strips next to them
 
     Returns:
-        float: Absolute value of the error
+        np.array: Square matrix with the size of the total number of strips
     """
     def ends_touch(surface, other):
         width = np.linalg.norm(surface[:, [0, -1]] - surface[:, [1, -2]], axis=0)
         gap = np.linalg.norm(surface[:, [0, -1], np.newaxis] - other[:, np.newaxis, :], axis=0) / width[:, np.newaxis]
         return np.any(gap[:, [0, -1]] < 0.05) or np.any(gap < 1e-6)
 
-    error = 0.
+    def edge_widths(edge):
+        strips = np.linalg.norm(np.diff(edge[1:], axis=1), axis=0)
+        return 0.5 * (np.append(strips, strips[-1]) + np.append(strips[0], strips))
+
+    influence = drag_influence([edge[1:] for edge in trailing_edges])
+    widths = [edge_widths(edge) for edge in trailing_edges]
+    first = np.cumsum([0] + [edge.shape[1] - 1 for edge in trailing_edges])
     for i, target in enumerate(trailing_edges):
         for j, source in enumerate(trailing_edges):
             if i == j or ends_touch(target, source) or ends_touch(source, target):
                 continue
             distance = np.linalg.norm(target[1:, :, np.newaxis] - source[1:, np.newaxis, :], axis=0)
-            # vortices that coincide in the projection may cancel each other
-            distance = np.maximum(distance, 1e-12)
-            flow = np.log(distance[1:] / distance[:-1]) / (4. * np.pi)
-            exact = flow[:, :-1] - flow[:, 1:]
-            midpoint = drag_influence([target[1:], source[1:]])[:len(circulation[i]), len(circulation[i]):]
-            error += rho * circulation[i].dot(midpoint - exact).dot(circulation[j])
-    return abs(error)
+            limit = 0.5 * min_distance * (widths[i][:, np.newaxis] + widths[j])
+            flow = np.log(np.maximum(distance, limit))
+            flow = (flow[1:] - flow[:-1]) / (4. * np.pi)
+            influence[first[i]:first[i + 1], first[j]:first[j + 1]] = flow[:, :-1] - flow[:, 1:]
+    return influence
 
 
-def wake_forces(edges, circulation, rho, speed):
+def interaction_error(trailing_edges, circulation, rho):
+    """
+    Estimate of the error in the drag from :func:`wake_influence` if vortices almost coincide with the ends of strips of
+    another surface: the change without the minimum distance
+
+    Args:
+        trailing_edges (list(np.array)): See :func:`wake_influence`
+        circulation (list(np.array)): Circulation of the strips of each surface at the trailing edge
+        rho (float): Density
+
+    Returns:
+        float: Absolute value of the error
+    """
+    gamma = np.hstack(circulation)
+    return rho * abs(gamma.dot(wake_influence(trailing_edges) - wake_influence(trailing_edges, 1e-9)).dot(gamma))
+
+
+def wake_forces(edges, circulation, rho, speed, influence=None):
     """
     Induced drag, side force and lift from the wake of a steady solution
 
@@ -108,6 +132,7 @@ def wake_forces(edges, circulation, rho, speed):
         circulation (list(np.array)): Circulation of the wake strips of each surface
         rho (float): Flow density
         speed (float): Flow speed
+        influence (np.array): Matrix from :func:`wake_influence`. By default, the one from :func:`drag_influence`
 
     Returns:
         list(np.array): One array ``(3 x n_strips)`` per surface with the drag, side force and lift of each strip. The
@@ -116,7 +141,9 @@ def wake_forces(edges, circulation, rho, speed):
     """
     gamma = np.hstack(circulation)
     width = np.hstack([np.diff(edge, axis=1) for edge in edges])
-    forces = np.vstack((rho * gamma * drag_influence(edges).dot(gamma),
+    if influence is None:
+        influence = drag_influence(edges)
+    forces = np.vstack((rho * gamma * influence.dot(gamma),
                         rho * speed * gamma * width[1],
                         -rho * speed * gamma * width[0]))
     return np.split(forces, np.cumsum([edge.shape[1] - 1 for edge in edges])[:-1], axis=1)
